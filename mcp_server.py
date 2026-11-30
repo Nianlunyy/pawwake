@@ -439,10 +439,16 @@ async def get_memory_summary(session_id: str | None = None) -> dict:
 
 @server.tool(
     description=(
-        "根据关键词或语义在历史对话记录中检索相关的原始对话片段，或者列出最近对话切片。"
+        "根据关键词或语义在历史对话记录中检索相关的原始对话片段。"
+        "full_content 默认 true 返回完整原话（避免截断导致反复重搜）；"
+        "传 full_content=false 时返回紧凑摘要片段。"
     )
 )
-async def recall_conversation_snippets(query: str, limit: int = 5) -> dict:
+async def recall_conversation_snippets(
+    query: str,
+    limit: int = 5,
+    full_content: bool = True,
+) -> dict:
     if not shared.DATABASE_ENABLED:
         raise ValueError("数据库未启用")
     query = (query or "").strip()
@@ -459,6 +465,7 @@ async def recall_conversation_snippets(query: str, limit: int = 5) -> dict:
                 max_matches_per_session=1,
                 context=1,
                 mode="hybrid",
+                full_content=full_content,
             )
             for item in results:
                 sid = item.get("session_id", "")
@@ -479,7 +486,7 @@ async def recall_conversation_snippets(query: str, limit: int = 5) -> dict:
                 sql = f"""
                     SELECT id, session_id, role, content, created_at
                     FROM conversations
-                    WHERE deleted_at IS NULL AND ({" OR ".join(where_parts)})
+                    WHERE deleted_at IS NULL AND role IN ('user', 'assistant') AND ({" OR ".join(where_parts)})
                     ORDER BY created_at DESC
                     LIMIT ${len(keywords) + 1}
                 """
@@ -488,7 +495,7 @@ async def recall_conversation_snippets(query: str, limit: int = 5) -> dict:
                 sql = """
                     SELECT id, session_id, role, content, created_at
                     FROM conversations
-                    WHERE deleted_at IS NULL AND content ILIKE '%' || $1 || '%'
+                    WHERE deleted_at IS NULL AND role IN ('user', 'assistant') AND content ILIKE '%' || $1 || '%'
                     ORDER BY created_at DESC
                     LIMIT $2
                 """
@@ -497,7 +504,8 @@ async def recall_conversation_snippets(query: str, limit: int = 5) -> dict:
             for row in rows:
                 t_str = row["created_at"].isoformat() if row.get("created_at") else ""
                 role = row.get("role", "")
-                content_snippet = (row.get("content") or "")[:500]
+                raw_content = row.get("content") or ""
+                content_snippet = raw_content if full_content else raw_content[:500]
                 snippets.append({
                     "session_id": row["session_id"],
                     "message_id": row["id"],
@@ -510,6 +518,7 @@ async def recall_conversation_snippets(query: str, limit: int = 5) -> dict:
     return {
         "status": "ok",
         "query": query,
+        "full_content": bool(full_content),
         "count": len(snippets),
         "snippets": snippets,
     }

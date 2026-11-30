@@ -602,7 +602,13 @@ def _content_excerpt(content: str, max_chars: int, terms=()) -> str:
     )
 
 
-def _assemble_fragments(all_messages, sorted_indices, matched_indices, match_terms=()):
+def _assemble_fragments(
+    all_messages,
+    sorted_indices,
+    matched_indices,
+    match_terms=(),
+    full_content: bool = False,
+):
     fragments = []
     fragment_ids = []
     current = []
@@ -619,10 +625,11 @@ def _assemble_fragments(all_messages, sorted_indices, matched_indices, match_ter
         message = all_messages[index]
         content = message["content"] or ""
         is_match = index in matched_indices
-        max_chars = 200 if is_match else 80
-        content = _content_excerpt(
-            content, max_chars, match_terms if is_match else ()
-        )
+        if not full_content:
+            max_chars = 200 if is_match else 80
+            content = _content_excerpt(
+                content, max_chars, match_terms if is_match else ()
+            )
         created_at = message["created_at"]
         if created_at is not None and hasattr(created_at, "isoformat"):
             created_at = created_at.isoformat()
@@ -1032,6 +1039,7 @@ async def search_chat_fragments(
     include_session_before: tuple | None = None,
     disjoint_fragments: bool = False,
     include_message_ids: bool = False,
+    full_content: bool = False,
 ):
     """检索历史对话。raw API 无状态，排除集合完全由调用方传入。"""
     from datetime import datetime, timezone
@@ -1265,11 +1273,15 @@ async def search_chat_fragments(
             for _, _, _, message_ids in plan["kept"]
             for message_id in message_ids
         })
-        full_content_ids = sorted({
-            message_id
-            for plan in plans
-            for message_id in plan["full_content_ids"]
-        })
+        full_content_ids = (
+            needed_ids
+            if full_content
+            else sorted({
+                message_id
+                for plan in plans
+                for message_id in plan["full_content_ids"]
+            })
+        )
         detail_rows = await conn.fetch(
             """SELECT id, role,
                       CASE WHEN id = ANY($2::int[])
@@ -1301,7 +1313,7 @@ async def search_chat_fragments(
                 for index, message_id in zip(indices, message_ids)
             }
             piece_fragments, _ = _assemble_fragments(
-                messages, indices, matched_indices, excerpt_terms
+                messages, indices, matched_indices, excerpt_terms, full_content=full_content
             )
             fragments.extend(piece_fragments)
             fragment_ids.append(fragment_id)

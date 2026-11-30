@@ -347,6 +347,32 @@ class TestMcpCatalogAndGetMemory(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await mcp_server.get_memory()
 
+    async def test_recall_conversation_snippets_defaults_to_full_content(self):
+        long_ctx = "前情铺垫" * 40  # 160 chars (> 80)
+        long_hit = "关键原话" * 80  # 320 chars (> 200)
+        messages = {
+            0: {"id": 1, "role": "user", "content": long_ctx, "created_at": "2026-11-28T10:00:00+00:00"},
+            1: {"id": 2, "role": "assistant", "content": long_hit, "created_at": "2026-11-28T10:01:00+00:00"},
+        }
+        compact_frags, _ = db_search._assemble_fragments(messages, [0, 1], {1}, ("关键原话",), full_content=False)
+        self.assertIn("…（省略）", compact_frags[0][0]["content"])
+        self.assertIn("…（省略）", compact_frags[0][1]["content"])
+
+        full_frags, _ = db_search._assemble_fragments(messages, [0, 1], {1}, ("关键原话",), full_content=True)
+        self.assertEqual(full_frags[0][0]["content"], long_ctx)
+        self.assertEqual(full_frags[0][1]["content"], long_hit)
+
+        with patch.object(shared, "DATABASE_ENABLED", True), \
+             patch.object(shared, "CONVERSATION_RECALL_ENABLED", True), \
+             patch("db.search.search_chat_fragments", new_callable=AsyncMock, return_value=([{"session_id": "s1", "fragments": full_frags}], 1)) as mock_frag:
+            res = await mcp_server.recall_conversation_snippets("关键原话")
+            self.assertTrue(res["full_content"])
+            self.assertTrue(mock_frag.call_args.kwargs["full_content"])
+            self.assertEqual(res["snippets"][0]["snippet"][1]["content"], long_hit)
+
+            await mcp_server.recall_conversation_snippets("关键原话", full_content=False)
+            self.assertFalse(mock_frag.call_args.kwargs["full_content"])
+
 
 class TestConcurrencyGuardrails(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_partition_rotation_executes_summary_only_once(self):
