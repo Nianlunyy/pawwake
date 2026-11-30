@@ -440,7 +440,7 @@ async def get_memory_summary(session_id: str | None = None) -> dict:
 @server.tool(
     description=(
         "根据关键词或语义在历史对话记录中检索相关的原始对话片段。"
-        "full_content 默认 true 返回完整原话（避免截断导致反复重搜）；"
+        "full_content 默认 true 返回完整原话（单条超过 2000 字时按关键词居中安全截断，防极端长文本撑爆上下文）；"
         "传 full_content=false 时返回紧凑摘要片段。"
     )
 )
@@ -505,7 +505,18 @@ async def recall_conversation_snippets(
                 t_str = row["created_at"].isoformat() if row.get("created_at") else ""
                 role = row.get("role", "")
                 raw_content = row.get("content") or ""
-                content_snippet = raw_content if full_content else raw_content[:500]
+                if full_content:
+                    content_snippet = (
+                        db_search._content_excerpt(
+                            raw_content,
+                            db_search._FULL_CONTENT_MAX_CHARS,
+                            keywords or (query,),
+                        )
+                        if len(raw_content) > db_search._FULL_CONTENT_MAX_CHARS
+                        else raw_content
+                    )
+                else:
+                    content_snippet = raw_content[:500]
                 snippets.append({
                     "session_id": row["session_id"],
                     "message_id": row["id"],

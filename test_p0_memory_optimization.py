@@ -362,6 +362,20 @@ class TestMcpCatalogAndGetMemory(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(full_frags[0][0]["content"], long_ctx)
         self.assertEqual(full_frags[0][1]["content"], long_hit)
 
+        # 极端超长消息（>2000字）触发安全护栏，按关键词居中保护截断
+        giant_paste = ("前缀填充" * 400) + "核心暗号在此" + ("后缀填充" * 400)
+        giant_frags, _ = db_search._assemble_fragments(
+            {0: {"id": 3, "role": "user", "content": giant_paste, "created_at": "2026-11-28T10:02:00+00:00"}},
+            [0],
+            {0},
+            ("核心暗号在此",),
+            full_content=True,
+        )
+        capped = giant_frags[0][0]["content"]
+        self.assertIn("核心暗号在此", capped)
+        self.assertIn("…（省略）", capped)
+        self.assertLessEqual(len(capped), db_search._FULL_CONTENT_MAX_CHARS + 20)
+
         with patch.object(shared, "DATABASE_ENABLED", True), \
              patch.object(shared, "CONVERSATION_RECALL_ENABLED", True), \
              patch("db.search.search_chat_fragments", new_callable=AsyncMock, return_value=([{"session_id": "s1", "fragments": full_frags}], 1)) as mock_frag:

@@ -602,6 +602,9 @@ def _content_excerpt(content: str, max_chars: int, terms=()) -> str:
     )
 
 
+_FULL_CONTENT_MAX_CHARS = 2000
+
+
 def _assemble_fragments(
     all_messages,
     sorted_indices,
@@ -625,7 +628,12 @@ def _assemble_fragments(
         message = all_messages[index]
         content = message["content"] or ""
         is_match = index in matched_indices
-        if not full_content:
+        if full_content:
+            if len(content) > _FULL_CONTENT_MAX_CHARS:
+                content = _content_excerpt(
+                    content, _FULL_CONTENT_MAX_CHARS, match_terms if is_match else ()
+                )
+        else:
             max_chars = 200 if is_match else 80
             content = _content_excerpt(
                 content, max_chars, match_terms if is_match else ()
