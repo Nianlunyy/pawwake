@@ -15,6 +15,7 @@ MAX_ORGANIZE_BATCH_PROMPT_CHARS = 12000
 MAX_CORE_CANDIDATES = 20
 MIN_CORE_MERGED_SOURCES = 3
 MIN_CORE_IMPORTANCE = 8
+MIN_CORE_RECALL_DAYS = 3
 
 ORGANIZE_DRAFT_PROMPT = """
 你是记忆整理助手。请将以下记忆整理成完整的事件记录。
@@ -73,6 +74,9 @@ def select_core_candidates(events: list) -> list:
             reasons.append(f"由 {len(merged_from)} 条记忆合并")
         if (event.get("importance") or 0) >= MIN_CORE_IMPORTANCE:
             reasons.append(f"重要度 {event['importance']}")
+        recall_days = int(event.get("recall_days_count") or 0)
+        if recall_days >= MIN_CORE_RECALL_DAYS:
+            reasons.append(f"跨 {recall_days} 个不同日期被召回印证")
         if reasons:
             candidate = dict(event)
             candidate["candidate_reasons"] = reasons

@@ -29,6 +29,7 @@ import shared
 import thought_guard
 from db import conversations as db_conversations
 from db import core as db_core
+from db import memories as db_memories
 from routes import chat as chat_routes
 
 logger = logging.getLogger(__name__)
@@ -421,6 +422,7 @@ def build_heartbeat_tail_note(
     surf_max_steps: int | None = None,
     active_topics: list[dict] | None = None,
     alarm_interacted_since_created: bool = False,
+    perception_memory: dict | None = None,
 ) -> str:
     """构建贴合生活质感的内心旁白纸条（不暴露系统模板与 JSON 格式）。"""
     time_desc = _describe_time_of_day(now_local)
@@ -485,9 +487,19 @@ def build_heartbeat_tail_note(
                 "——除非阿狸主动提起，否则这次请彻底翻篇，不要再顺着这些旧话头重复念叨、反复叮嘱或车轱辘话；没别的新鲜事就直接 [SILENT]。"
             )
 
+    perception_clause = ""
+    if isinstance(perception_memory, dict) and (perception_memory.get("content") or "").strip():
+        raw_content = str(perception_memory["content"]).strip()
+        excerpt = raw_content[:200] + ("…" if len(raw_content) > 200 else "")
+        date_prefix = memory_pipeline._memory_date_prefix(perception_memory)
+        perception_clause = (
+            "\n【心绪闪念参考（仅供心绪参考，若与当下问候氛围不合请直接忽略，无需强行提及）】："
+            f"{date_prefix}{excerpt}"
+        )
+
     return (
         f"（现在是{time_desc}{weather_clause}。距离阿狸上次和你说话已经{gap_desc}，她这会儿大概在忙自己的事。"
-        f"{unread_clause}{alarm_clause}{tool_clause}{topic_clause}\n"
+        f"{unread_clause}{alarm_clause}{tool_clause}{topic_clause}{perception_clause}\n"
         f"这次结束后，你可以按实际心情在以下三种方式里任选其一：\n"
         f"1. 只回复 [SILENT]：如果觉得此刻没什么非说不可的、或脑子里只有“忙完了吗 / 喝水没 / 注意休息”这种泛泛寒暄，请继续安静做自己的事；\n"
         f"2. 仅记录后台手账：如果刚刚自己逛了东西、查了点事或心里冒出独自的碎碎念，暂时不想敲门打扰她，请只输出 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">你的探索经过或内心随记</event_capsule>（不占未读打扰）；\n"
@@ -1488,6 +1500,29 @@ async def _run_heartbeat_tick_locked(
     surf_quota_remaining = int(gate.get("surf_quota_remaining", max(0, surf_daily_limit - daily_surf_count)))
     effective_max_tool_steps = min(surf_max_steps, 5) if surf_quota_remaining > 0 else 1
 
+    # P2 心跳自发回忆漂移（Perception）：仅普通自主唤醒、按 15%~20% 低概率抽 1 条旧记忆作心绪参考
+    perception_memory = None
+    perception_prob = float(getattr(shared, "HEARTBEAT_PERCEPTION_PROBABILITY", 0.18) or 0.0)
+    if (
+        shared.MEMORY_ENABLED
+        and not due_alarm_reason
+        and perception_prob > 0.0
+        and random.random() < perception_prob
+    ):
+        try:
+            is_night = now_local.hour >= 22 or now_local.hour < 6
+            perception_memory = await db_memories.pick_spontaneous_perception_memory(
+                is_night=is_night,
+            )
+            if perception_memory:
+                print(
+                    f"💭 心跳自发回忆命中: id={perception_memory.get('id')} "
+                    f"(pool={perception_memory.get('pool')}, night={is_night})"
+                )
+        except Exception as exc:
+            logger.debug("heartbeat perception fetch skipped: %s", exc)
+            perception_memory = None
+
     tail_note = build_heartbeat_tail_note(
         now_local,
         gate.get("interaction_gap_minutes", gate["elapsed_minutes"]),
@@ -1500,6 +1535,7 @@ async def _run_heartbeat_tick_locked(
         surf_max_steps=surf_max_steps,
         active_topics=active_topics,
         alarm_interacted_since_created=bool(gate.get("alarm_interacted_since_created")),
+        perception_memory=perception_memory,
     )
 
     resolved_system_prompt = await shared.get_system_prompt()

@@ -364,19 +364,20 @@ async def _check_pinned_budget(
 
 async def save_memory(content: str, importance: int = 5, source_session: str = "",
                       created_at: datetime = None, title: str = None,
-                      layer: int = 1, event_date=None, external_id: str = None):
+                      layer: int = 1, event_date=None, external_id: str = None,
+                      authored_by: str = None, is_protected: bool = False):
     """created_at 传入时保留原时间（备份恢复用），否则落库默认 NOW()"""
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "INSERT INTO memories "
             "(content, importance, source_session, created_at, title, layer, "
-            "event_date, external_id, is_active) "
-            "VALUES ($1, $2, $3, COALESCE($4, NOW()), $5, $6, $7, $8, TRUE) "
+            "event_date, external_id, authored_by, is_protected, is_active) "
+            "VALUES ($1, $2, $3, COALESCE($4, NOW()), $5, $6, $7, $8, $9, $10, TRUE) "
             "ON CONFLICT (external_id) WHERE external_id IS NOT NULL "
             "DO NOTHING RETURNING id",
             content, importance, source_session, created_at, title, layer,
-            event_date, external_id,
+            event_date, external_id, authored_by, bool(is_protected),
         )
 
         # MEMORY_VECTOR_ENABLED 时自动计算 embedding
@@ -451,7 +452,8 @@ async def save_extracted_memory(
             if requested_id in allowed_ids:
                 predecessor = await conn.fetchrow(
                     """
-                    SELECT id, is_active, superseded_by, layer, is_pinned
+                    SELECT id, is_active, superseded_by, layer, is_pinned,
+                           COALESCE(is_protected, FALSE) AS is_protected
                     FROM memories
                     WHERE id = $1
                     FOR UPDATE
@@ -459,17 +461,27 @@ async def save_extracted_memory(
                     requested_id,
                 )
                 predecessor_layer = (predecessor.get("layer") if predecessor else None) or 1
+                predecessor_protected = bool(predecessor.get("is_protected")) if predecessor else False
                 if (
                     predecessor
                     and predecessor["is_active"] is True
                     and predecessor["superseded_by"] is None
-                    and (predecessor_layer != 1 or predecessor["is_pinned"] is True)
+                    and (
+                        predecessor_layer != 1
+                        or predecessor["is_pinned"] is True
+                        or predecessor_protected
+                    )
                 ):
-                    # 后台提取只允许接管普通碎片；事件、核心和常驻记忆不在这里静默归档，
+                    # 后台提取只允许接管普通碎片；事件、核心、常驻和亲笔受保护记忆不在这里静默归档，
                     # 新事实照常按碎片保存，旧行保持 active，冲突留给整理流程处理。
+                    shield_tags = []
+                    if predecessor["is_pinned"]:
+                        shield_tags.append("常驻")
+                    if predecessor_protected:
+                        shield_tags.append("亲笔保护")
+                    tag_str = f"，{'/'.join(shield_tags)}" if shield_tags else ""
                     print(
-                        f"🛡️ 记忆 {requested_id}（layer {predecessor_layer}"
-                        f"{'，常驻' if predecessor['is_pinned'] else ''}）拒绝后台自动取代，"
+                        f"🛡️ 记忆 {requested_id}（layer {predecessor_layer}{tag_str}）拒绝后台自动取代，"
                         f"新事实已按碎片保存为 {new_id}，旧记忆保持活跃"
                     )
                 elif (
@@ -509,6 +521,7 @@ async def save_extracted_memory(
                       AND superseded_by IS NULL
                       AND COALESCE(layer, 1) = 1
                       AND COALESCE(is_pinned, FALSE) = FALSE
+                      AND COALESCE(is_protected, FALSE) = FALSE
                     RETURNING id
                     """,
                     norm_fact_key,
@@ -559,7 +572,9 @@ async def get_memory_by_id(memory_id: int):
             """
             SELECT id, content, importance, title, layer, event_date,
                    source_session, external_id, is_active, is_pinned,
-                   fact_key, valid_as_of, valid_until, created_at
+                   fact_key, valid_as_of, valid_until,
+                   authored_by, is_protected, recall_days_count, last_recall_date,
+                   created_at
             FROM memories
             WHERE id = $1
             """,
@@ -584,7 +599,9 @@ async def get_memories_by_ids(memory_ids: list[int]) -> list[dict]:
             """
             SELECT id, content, importance, title, layer, event_date,
                    source_session, external_id, is_active, is_pinned,
-                   fact_key, valid_as_of, valid_until, created_at
+                   fact_key, valid_as_of, valid_until,
+                   authored_by, is_protected, recall_days_count, last_recall_date,
+                   created_at
             FROM memories
             WHERE id = ANY($1::int[])
             """,
@@ -949,8 +966,17 @@ async def search_memories(
 
             ids = [r["id"] for r in results]
             await conn.execute(
-                "UPDATE memories SET last_accessed = NOW() WHERE id = ANY($1::int[])",
+                """UPDATE memories
+                   SET last_accessed = NOW(),
+                       recall_days_count = CASE
+                           WHEN last_recall_date IS DISTINCT FROM $2::date
+                           THEN COALESCE(recall_days_count, 0) + 1
+                           ELSE COALESCE(recall_days_count, 0)
+                       END,
+                       last_recall_date = $2::date
+                   WHERE id = ANY($1::int[])""",
                 ids,
+                local_today,
             )
         else:
             print(f"🔍 搜索 '{query}' → 关键词 {keywords[:8]} → 无结果" + (f"（{filtered} 条被分数阈值过滤）" if filtered else ""))
@@ -1278,8 +1304,17 @@ async def search_memories_hybrid(
 
             ids = [r["id"] for r in results]
             await conn.execute(
-                "UPDATE memories SET last_accessed = NOW() WHERE id = ANY($1::int[])",
+                """UPDATE memories
+                   SET last_accessed = NOW(),
+                       recall_days_count = CASE
+                           WHEN last_recall_date IS DISTINCT FROM $2::date
+                           THEN COALESCE(recall_days_count, 0) + 1
+                           ELSE COALESCE(recall_days_count, 0)
+                       END,
+                       last_recall_date = $2::date
+                   WHERE id = ANY($1::int[])""",
                 ids,
+                local_today,
             )
         else:
             print(f"🔍 混合搜索 '{query}' → 无结果" + (f"（{filtered} 条被过滤）" if filtered else ""))
@@ -1920,7 +1955,7 @@ async def get_active_pinned_memories():
 
 
 async def get_core_candidate_memories(min_merged_sources: int, min_importance: int,
-                                      limit: int):
+                                      limit: int, min_recall_days: int = 3):
     """Return the bounded active layer-2 rows that match core-candidate rules."""
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
@@ -1928,20 +1963,24 @@ async def get_core_candidate_memories(min_merged_sources: int, min_importance: i
         rows = await conn.fetch("""
             SELECT id, content, importance, source_session, created_at,
                    layer, title, is_active, merged_from, event_date, superseded_by,
-                   remind_at, reminder_delivered_at
+                   remind_at, reminder_delivered_at,
+                   COALESCE(recall_days_count, 0) AS recall_days_count,
+                   COALESCE(is_protected, FALSE) AS is_protected
             FROM memories
             WHERE layer = 2
               AND is_active = TRUE
               AND (
                   cardinality(COALESCE(merged_from, '{}'::int[])) >= $1
                   OR importance >= $2
+                  OR COALESCE(recall_days_count, 0) >= $4
               )
             ORDER BY (
                 (cardinality(COALESCE(merged_from, '{}'::int[])) >= $1)::int
                 + (importance >= $2)::int
+                + (COALESCE(recall_days_count, 0) >= $4)::int
             ) DESC, id
             LIMIT $3
-        """, min_merged_sources, min_importance, limit)
+        """, min_merged_sources, min_importance, limit, min_recall_days)
         return [dict(row) for row in rows]
 
 
@@ -2123,6 +2162,7 @@ async def get_organizable_memories_by_date(event_date):
             ) = $1
             AND NOT (remind_at IS NOT NULL AND reminder_delivered_at IS NULL)
             AND is_pinned = FALSE
+            AND COALESCE(is_protected, FALSE) = FALSE
             ORDER BY created_at, id
         """, event_date, shared.TIMEZONE_HOURS)
         return [dict(r) for r in rows]
@@ -2304,8 +2344,9 @@ async def update_memory_with_layer(memory_id: int, content: str = None,
                                     is_pinned: bool = None,
                                     fact_key=_UNSET,
                                     valid_as_of=_UNSET,
-                                    valid_until=_UNSET):
-    """更新记忆（支持三层架构、fact_key 与有效时间字段）"""
+                                    valid_until=_UNSET,
+                                    is_protected: bool = None):
+    """更新记忆（支持三层架构、fact_key、有效时间与亲笔保护位）"""
     updates = []
     params = []
     param_idx = 2  # $1 给 memory_id
@@ -2343,6 +2384,11 @@ async def update_memory_with_layer(memory_id: int, content: str = None,
     if is_pinned is not None:
         updates.append(f"is_pinned = ${param_idx}")
         params.append(is_pinned)
+        param_idx += 1
+
+    if is_protected is not None:
+        updates.append(f"is_protected = ${param_idx}")
+        params.append(bool(is_protected))
         param_idx += 1
 
     if fact_key is not _UNSET:
@@ -2685,4 +2731,166 @@ async def revert_merge_batch(memory_ids: list = None, revert_all: bool = False) 
                 "restored": len(restored_ids),
                 "skipped": len(skipped_ids),
             }
+
+
+async def pick_spontaneous_perception_memory(
+    *,
+    is_night: bool = False,
+    min_age_days: int = 3,
+    high_pool_ratio: float = 0.6,
+    rng=None,
+) -> dict | None:
+    """心跳自发回忆漂移（Perception）：轻量单条抽取（60% 高重要度/核心/亲笔池，40% 随机漂移）。
+
+    绝不拉取全表，严格排除常驻记忆（已前置缓存）与已过期事实。
+    """
+    import random as _random
+
+    r = rng or _random
+    use_high_pool = r.random() < max(0.0, min(1.0, float(high_pool_ratio)))
+    local_today = _local_today()
+    min_age = max(0, int(min_age_days))
+
+    pool = await db_core.get_pool()
+    async with pool.acquire() as conn:
+        base_where = """
+            is_active = TRUE
+            AND COALESCE(is_pinned, FALSE) = FALSE
+            AND remind_at IS NULL
+            AND (valid_until IS NULL OR valid_until > $1::date)
+        """
+        high_clause = (
+            "(COALESCE(is_protected, FALSE) = TRUE OR COALESCE(layer, 1) >= 2 OR importance >= 7)"
+            if not is_night
+            else "(COALESCE(is_protected, FALSE) = TRUE OR importance >= 7 OR COALESCE(layer, 1) >= 2)"
+        )
+        age_clause = "AND created_at <= NOW() - make_interval(days => $2)" if min_age > 0 else ""
+
+        row = None
+        picked_pool = "high_importance" if use_high_pool else "drift"
+        if use_high_pool:
+            if is_night:
+                # 深夜 22:00-06:00 优先在亲笔保护/高重要度池里随机抽
+                row = await conn.fetchrow(
+                    f"""SELECT id, content, importance, layer, event_date, created_at,
+                               COALESCE(is_protected, FALSE) AS is_protected
+                        FROM memories
+                        WHERE {base_where} AND {high_clause} {age_clause}
+                        ORDER BY COALESCE(is_protected, FALSE) DESC, RANDOM()
+                        LIMIT 1""",
+                    *([local_today, min_age] if min_age > 0 else [local_today]),
+                )
+            else:
+                row = await conn.fetchrow(
+                    f"""SELECT id, content, importance, layer, event_date, created_at,
+                               COALESCE(is_protected, FALSE) AS is_protected
+                        FROM memories
+                        WHERE {base_where} AND {high_clause} {age_clause}
+                        ORDER BY RANDOM()
+                        LIMIT 1""",
+                    *([local_today, min_age] if min_age > 0 else [local_today]),
+                )
+
+        if row is None:
+            picked_pool = "drift"
+            row = await conn.fetchrow(
+                f"""SELECT id, content, importance, layer, event_date, created_at,
+                           COALESCE(is_protected, FALSE) AS is_protected
+                    FROM memories
+                    WHERE {base_where} {age_clause}
+                    ORDER BY RANDOM()
+                    LIMIT 1""",
+                *([local_today, min_age] if min_age > 0 else [local_today]),
+            )
+
+        # 若满足 min_age_days 的旧记忆池为空（新库刚建），温和回退到任意活跃非常驻记忆
+        if row is None and min_age > 0:
+            row = await conn.fetchrow(
+                f"""SELECT id, content, importance, layer, event_date, created_at,
+                           COALESCE(is_protected, FALSE) AS is_protected
+                    FROM memories
+                    WHERE {base_where}
+                    ORDER BY RANDOM()
+                    LIMIT 1""",
+                local_today,
+            )
+
+    if not row:
+        return None
+    result = dict(row)
+    result["pool"] = picked_pool
+    return result
+
+
+async def fade_stale_fragments(
+    stale_days: int = 180,
+    max_importance: int = 4,
+    *,
+    dry_run: bool = True,
+    limit: int = 200,
+) -> dict:
+    """低热碎片温和淡化（软归档 is_active=FALSE，永不物理删除，可随时恢复）。
+
+    严格保护：事件/核心记忆（layer >= 2）、常驻记忆（is_pinned）、亲笔受保护记忆（is_protected）、
+    未送达提醒（remind_at IS NOT NULL）一律永不淡化。
+    """
+    safe_days = max(30, int(stale_days))
+    safe_max_imp = max(1, min(10, int(max_importance)))
+    safe_limit = max(1, min(500, int(limit)))
+
+    pool = await db_core.get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, content, importance, created_at, last_accessed
+            FROM memories
+            WHERE is_active = TRUE
+              AND COALESCE(layer, 1) = 1
+              AND COALESCE(is_pinned, FALSE) = FALSE
+              AND COALESCE(is_protected, FALSE) = FALSE
+              AND importance <= $1
+              AND remind_at IS NULL
+              AND COALESCE(last_accessed, created_at) < NOW() - make_interval(days => $2)
+            ORDER BY COALESCE(last_accessed, created_at) ASC, id ASC
+            LIMIT $3
+            """,
+            safe_max_imp,
+            safe_days,
+            safe_limit,
+        )
+        candidate_ids = [int(r["id"]) for r in rows]
+        if dry_run or not candidate_ids:
+            return {
+                "status": "preview" if dry_run else "ok",
+                "dry_run": bool(dry_run),
+                "stale_days": safe_days,
+                "max_importance": safe_max_imp,
+                "matched_count": len(candidate_ids),
+                "faded_count": 0,
+                "sample_ids": candidate_ids[:20],
+            }
+
+        updated = await conn.fetch(
+            """
+            UPDATE memories
+            SET is_active = FALSE
+            WHERE id = ANY($1::int[])
+              AND is_active = TRUE
+              AND COALESCE(layer, 1) = 1
+              AND COALESCE(is_pinned, FALSE) = FALSE
+              AND COALESCE(is_protected, FALSE) = FALSE
+            RETURNING id
+            """,
+            candidate_ids,
+        )
+        faded_ids = [int(r["id"]) for r in updated]
+        return {
+            "status": "ok",
+            "dry_run": False,
+            "stale_days": safe_days,
+            "max_importance": safe_max_imp,
+            "matched_count": len(candidate_ids),
+            "faded_count": len(faded_ids),
+            "faded_ids": faded_ids,
+        }
 

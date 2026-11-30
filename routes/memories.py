@@ -296,12 +296,16 @@ async def api_update_memory(memory_id: int, request: Request):
     is_pinned = data.get("is_pinned")
     if is_pinned is not None and not isinstance(is_pinned, bool):
         return JSONResponse(status_code=400, content={"error": "is_pinned 必须是布尔值"})
+    is_protected = data.get("is_protected")
+    if is_protected is not None and not isinstance(is_protected, bool):
+        return JSONResponse(status_code=400, content={"error": "is_protected 必须是布尔值"})
     kwargs = {
         "content": data.get("content"),
         "importance": data.get("importance"),
         "title": data.get("title"),
         "layer": data.get("layer"),
         "is_pinned": is_pinned,
+        "is_protected": is_protected,
     }
     if "fact_key" in data:
         kwargs["fact_key"] = data.get("fact_key")
@@ -545,6 +549,7 @@ async def api_core_candidates():
         memory_consolidator.MIN_CORE_MERGED_SOURCES,
         memory_consolidator.MIN_CORE_IMPORTANCE,
         memory_consolidator.MAX_CORE_CANDIDATES,
+        min_recall_days=memory_consolidator.MIN_CORE_RECALL_DAYS,
     )
     candidates = memory_consolidator.select_core_candidates(events)
     tz_offset = timezone(timedelta(hours=shared.TIMEZONE_HOURS))
@@ -556,6 +561,35 @@ async def api_core_candidates():
                     value = value.replace(tzinfo=timezone.utc)
                 candidate[key] = value.astimezone(tz_offset).strftime("%Y-%m-%d %H:%M:%S")
     return {"candidates": candidates, "total": len(candidates)}
+
+
+@router.post("/api/memories/fade-stale")
+async def api_fade_stale_fragments(request: Request):
+    """温和淡化长期未被召回的低重要度碎片（默认 dry_run=true 预览，支持外部 Cron 定期触发）。
+
+    仅作用于 layer=1 且非 pinned、非 protected、无未送达提醒的碎片，只做可恢复软归档。
+    """
+    if not shared.MEMORY_ENABLED:
+        return {"error": "记忆系统未启用"}
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        return JSONResponse(status_code=400, content={"error": "请求体必须为 JSON 对象"})
+    try:
+        stale_days = int(data.get("stale_days", 180))
+        max_importance = int(data.get("max_importance", 4))
+        limit = int(data.get("limit", 200))
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=400, content={"error": "stale_days / max_importance / limit 必须为整数"})
+    dry_run = bool(data.get("dry_run", True))
+    return await db_memories.fade_stale_fragments(
+        stale_days=stale_days,
+        max_importance=max_importance,
+        dry_run=dry_run,
+        limit=limit,
+    )
 
 
 @router.post("/api/memories/{memory_id}/promote")

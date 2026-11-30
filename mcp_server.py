@@ -90,6 +90,8 @@ def _serialize_memory_catalog(memory) -> dict:
     description=(
         "添加一条 Pawwake 记忆。记忆默认进入碎片层且不会自动设为常驻；"
         "如需常驻，请再调用 pin_memory。"
+        "如为主对话 AI 亲笔记录的重要第一人称感受或珍贵时刻，可传 is_protected=true 开启保护位，"
+        "受保护记忆不会被后台自动提取覆盖、整理压缩或低热淡化。"
     )
 )
 async def add_memory(
@@ -99,6 +101,7 @@ async def add_memory(
     layer: int = 1,
     event_date: str | None = None,
     external_id: str | None = None,
+    is_protected: bool = False,
 ) -> dict:
     _require_memory_enabled()
     content = content.strip()
@@ -134,6 +137,9 @@ async def add_memory(
                     "duplicate_reason": dup.get("reason"),
                 }
 
+    if not isinstance(is_protected, bool):
+        raise ValueError("is_protected 必须是布尔值")
+
     memory_id = await db_memories.save_memory(
         content=content,
         importance=importance,
@@ -142,6 +148,8 @@ async def add_memory(
         layer=layer,
         event_date=parsed_event_date,
         external_id=external_id,
+        authored_by="assistant" if is_protected else None,
+        is_protected=is_protected,
     )
     if memory_id is None:
         existing = (
@@ -165,6 +173,8 @@ async def add_memory(
             "external_id": external_id,
             "is_active": True,
             "is_pinned": False,
+            "is_protected": is_protected,
+            "authored_by": "assistant" if is_protected else None,
         },
     }
 
@@ -274,13 +284,14 @@ async def get_memory(
     }
 
 
-@server.tool(description="更新一条 Pawwake 记忆的正文、重要度、标题或层级。")
+@server.tool(description="更新一条 Pawwake 记忆的正文、重要度、标题、层级或亲笔保护位。")
 async def update_memory(
     memory_id: int,
     content: str | None = None,
     importance: int | None = None,
     title: str | None = None,
     layer: int | None = None,
+    is_protected: bool | None = None,
 ) -> dict:
     _require_memory_enabled()
     memory_id = _memory_id(memory_id)
@@ -300,9 +311,11 @@ async def update_memory(
         or layer not in (1, 2, 3)
     ):
         raise ValueError("layer 必须是 1、2 或 3")
+    if is_protected is not None and not isinstance(is_protected, bool):
+        raise ValueError("is_protected 必须是布尔值")
     if title is not None:
         title = title.strip()
-    if all(value is None for value in (content, importance, title, layer)):
+    if all(value is None for value in (content, importance, title, layer, is_protected)):
         raise ValueError("至少提供一个要更新的字段")
 
     updated = await db_memories.update_memory_with_layer(
@@ -311,6 +324,7 @@ async def update_memory(
         importance=importance,
         title=title,
         layer=layer,
+        is_protected=is_protected,
     )
     if not updated:
         raise ValueError("记忆不存在")

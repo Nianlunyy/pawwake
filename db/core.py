@@ -465,6 +465,24 @@ async def init_tables():
             ON memories (fact_key)
             WHERE is_active = TRUE AND fact_key IS NOT NULL;
         """)
+
+        # P2 主 AI 亲笔感受保护位与跨日召回印证计数
+        await conn.execute("""
+            ALTER TABLE memories
+            ADD COLUMN IF NOT EXISTS authored_by TEXT DEFAULT NULL;
+        """)
+        await conn.execute("""
+            ALTER TABLE memories
+            ADD COLUMN IF NOT EXISTS is_protected BOOLEAN DEFAULT FALSE;
+        """)
+        await conn.execute("""
+            ALTER TABLE memories
+            ADD COLUMN IF NOT EXISTS recall_days_count INTEGER DEFAULT 0;
+        """)
+        await conn.execute("""
+            ALTER TABLE memories
+            ADD COLUMN IF NOT EXISTS last_recall_date DATE DEFAULT NULL;
+        """)
         await conn.execute("""
             DO $$ BEGIN
                 IF NOT EXISTS (

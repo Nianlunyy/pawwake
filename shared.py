@@ -248,6 +248,11 @@ HEARTBEAT_WEATHER_LAT = float(os.getenv("HEARTBEAT_WEATHER_LAT", "32.0603"))
 HEARTBEAT_WEATHER_LON = float(os.getenv("HEARTBEAT_WEATHER_LON", "118.7969"))
 HEARTBEAT_SURF_DAILY_LIMIT = max(0, int(os.getenv("HEARTBEAT_SURF_DAILY_LIMIT", "2")))
 HEARTBEAT_SURF_MAX_STEPS = max(2, int(os.getenv("HEARTBEAT_SURF_MAX_STEPS", "5")))
+# 心跳自发回忆漂移（Perception）触发概率（默认 0.18，控制在 15%~20%；0 = 关闭）
+HEARTBEAT_PERCEPTION_PROBABILITY = max(
+    0.0,
+    min(1.0, float(os.getenv("HEARTBEAT_PERCEPTION_PROBABILITY", "0.18"))),
+)
 CUPLIVO_ORIGIN = os.getenv("CUPLIVO_ORIGIN", "").strip().rstrip("/")
 HEARTBEAT_TOOL_CONFIG: dict = {}
 
@@ -328,6 +333,7 @@ SETTINGS_TYPES = {
     "HEARTBEAT_WEATHER_CITY": lambda value: str(value).strip(),
     "HEARTBEAT_SURF_DAILY_LIMIT": lambda value: max(0, min(10, int(value))),
     "HEARTBEAT_SURF_MAX_STEPS": lambda value: max(2, min(10, int(value))),
+    "HEARTBEAT_PERCEPTION_PROBABILITY": lambda value: max(0.0, min(1.0, float(value))),
     "XHS_COOKIE": lambda value: str(value).strip(),
 }
 SETTINGS_ALLOW_EMPTY = {
