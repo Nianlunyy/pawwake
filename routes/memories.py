@@ -296,14 +296,23 @@ async def api_update_memory(memory_id: int, request: Request):
     is_pinned = data.get("is_pinned")
     if is_pinned is not None and not isinstance(is_pinned, bool):
         return JSONResponse(status_code=400, content={"error": "is_pinned 必须是布尔值"})
+    kwargs = {
+        "content": data.get("content"),
+        "importance": data.get("importance"),
+        "title": data.get("title"),
+        "layer": data.get("layer"),
+        "is_pinned": is_pinned,
+    }
+    if "fact_key" in data:
+        kwargs["fact_key"] = data.get("fact_key")
+    if "valid_as_of" in data:
+        kwargs["valid_as_of"] = data.get("valid_as_of")
+    if "valid_until" in data:
+        kwargs["valid_until"] = data.get("valid_until")
     try:
         updated = await db_memories.update_memory_with_layer(
             memory_id,
-            content=data.get("content"),
-            importance=data.get("importance"),
-            title=data.get("title"),
-            layer=data.get("layer"),
-            is_pinned=is_pinned,
+            **kwargs,
         )
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
@@ -501,7 +510,8 @@ async def api_manual_consolidate(request: Request):
 
     async def _run():
         try:
-            _consolidate_status["result"] = await build_preview()
+            async with shared.get_background_task_semaphore():
+                _consolidate_status["result"] = await build_preview()
             print(f"[manual/consolidate] 草稿生成完成: {label}")
         except Exception as exc:
             logger.exception("Memory organization preview failed: %s", label)
@@ -903,7 +913,8 @@ async def start_memory_embedding_backfill():
     async def run_backfill():
         try:
             while _backfill_mem_status["running"]:
-                updated = await db_memories.backfill_memory_embeddings(batch_size=20)
+                async with shared.get_background_task_semaphore():
+                    updated = await db_memories.backfill_memory_embeddings(batch_size=20)
                 _backfill_mem_status["done"] += updated
 
                 if updated == 0:

@@ -157,6 +157,18 @@ def parse_remind_at(value):
     return parsed
 
 
+def parse_validity_date(value):
+    """解析模型给出的有效日期（YYYY-MM-DD）；非法或空值一律返回 None。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    try:
+        from datetime import date as _date
+        return _date.fromisoformat(raw[:10])
+    except ValueError:
+        return None
+
+
 EXTRACTION_PROMPT = """你是信息提取专家，负责从对话中识别并提取值得长期记住的关键信息。
 
 
@@ -185,6 +197,20 @@ EXTRACTION_PROMPT = """你是信息提取专家，负责从对话中识别并提
 - 格式为带时区偏移的 ISO 8601，如 {remind_example}；相对日期按上面的当前本地时间和日期对照表换算
 - 明确要求提醒但只给了截止日期、没给提醒时点或提前量的（"月底要交报告，你提醒我"），落在截止日当天 00:00；"别让我拖到最后一天"这类话不推成提前，只有阿狸明确说了"提前一天提醒"之类才往前移
 
+# 高频易变状态键（fact_key）与有效时间（valid_as_of / valid_until）
+- 仅当记忆属于下方 10 个高频易变状态之一时才填写 fact_key，其余普通事件或不确定时一律填 null；**严禁自造列表之外的键名**：
+  - `state:health`（当前身体症状/健康/用药状态）
+  - `state:sleep_schedule`（当前作息与睡眠状态）
+  - `state:mood_phase`（近期持续情绪阶段或压力源，非单句瞬时情绪）
+  - `state:work_focus`（当前主力工作/学习/项目重心）
+  - `state:location_trip`（当前所在城市/居住/出差旅行状态）
+  - `pref:diet`（当前饮食口味偏好或阶段性忌口）
+  - `pref:drink`（当前常喝饮品偏好）
+  - `pref:routine`（当前日常习惯/运动/娱乐追更偏好）
+  - `plan:near_term`（近期明确推进中的计划或目标）
+  - `relation:family_pet`（家人/宠物/身边重要人的当前近况）
+- valid_as_of / valid_until 仅在对话明确提到起止日期时填写 `YYYY-MM-DD`（如"下月起调岗""出差到周五"），否则填 null。
+
 # 严禁提取【噪声过滤】
 - 日常无意义寒暄（"你好""在吗"）
 - 纯知识性讲解（百科、翻译、代码实现等不涉及双方私人关系的内容）
@@ -209,10 +235,10 @@ EXTRACTION_PROMPT = """你是信息提取专家，负责从对话中识别并提
 # 输出格式
 请用以下 JSON 格式返回（不要包含其他内容）：
 [
-  {{"content": "记忆内容", "importance": 分数, "action": "new", "candidate_id": null, "remind_at": null, "source_refs": [1]}},
-  {{"content": "记忆内容", "importance": 分数, "action": "duplicate", "candidate_id": 旧记忆ID, "remind_at": null, "source_refs": [2]}},
-  {{"content": "记忆内容", "importance": 分数, "action": "supersede", "candidate_id": 被取代的旧记忆ID, "remind_at": null, "source_refs": [3]}},
-  {{"content": "阿狸明天下午三点要交报告，让我到时候提醒", "importance": 分数, "action": "new", "candidate_id": null, "remind_at": "{remind_example}", "source_refs": [4]}}
+  {{"content": "记忆内容", "importance": 分数, "action": "new", "candidate_id": null, "remind_at": null, "fact_key": null, "valid_as_of": null, "valid_until": null, "source_refs": [1]}},
+  {{"content": "记忆内容", "importance": 分数, "action": "duplicate", "candidate_id": 旧记忆ID, "remind_at": null, "fact_key": null, "valid_as_of": null, "valid_until": null, "source_refs": [2]}},
+  {{"content": "记忆内容", "importance": 分数, "action": "supersede", "candidate_id": 被取代的旧记忆ID, "remind_at": null, "fact_key": "pref:drink", "valid_as_of": null, "valid_until": null, "source_refs": [3]}},
+  {{"content": "阿狸明天下午三点要交报告，让我到时候提醒", "importance": 分数, "action": "new", "candidate_id": null, "remind_at": "{remind_example}", "fact_key": null, "valid_as_of": null, "valid_until": null, "source_refs": [4]}}
 ]
 
 source_refs 只填写每条记忆直接依据的对话证据编号，必须是对话里出现的 [证据#N]；不要把同一窗口里无关消息的编号带上。
@@ -545,6 +571,9 @@ async def extract_memories(messages: List[Dict[str, str]], existing_memories: Li
                         "action": action,
                         "candidate_id": candidate_id,
                         "remind_at": parse_remind_at(mem.get("remind_at")),
+                        "fact_key": shared.normalize_fact_key(mem.get("fact_key")),
+                        "valid_as_of": parse_validity_date(mem.get("valid_as_of")),
+                        "valid_until": parse_validity_date(mem.get("valid_until")),
                         "source_message_ids": source_message_ids,
                     })
 

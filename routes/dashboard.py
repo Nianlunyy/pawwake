@@ -450,6 +450,20 @@ async def save_settings(request: Request):
         return shared._api_failure("保存设置失败")
 
 
+@settings_router.get("/api/admin/recall-explain")
+async def api_get_recall_explain(limit: int = 20):
+    """返回最近有界环形队列里的召回诊断明细（最新在前，零数据库膨胀）。"""
+    import memory_pipeline
+
+    safe_limit = max(1, min(50, int(limit)))
+    entries = memory_pipeline.get_recent_recall_explains(limit=safe_limit)
+    return {
+        "status": "ok",
+        "count": len(entries),
+        "entries": entries,
+    }
+
+
 @settings_router.post("/api/xhs/check-login")
 async def check_xhs_cookie(request: Request):
     """检测当前或传入的小红书 Cookie 是否有效（绝不回传明文 Cookie）。"""

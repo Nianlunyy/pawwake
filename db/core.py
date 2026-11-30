@@ -446,6 +446,25 @@ async def init_tables():
             ALTER TABLE memories
             ADD COLUMN IF NOT EXISTS superseded_by INTEGER;
         """)
+
+        # P1 事实有效时间与有限 fact_key（旧记录全部保持 NULL，完全向后兼容）
+        await conn.execute("""
+            ALTER TABLE memories
+            ADD COLUMN IF NOT EXISTS fact_key TEXT DEFAULT NULL;
+        """)
+        await conn.execute("""
+            ALTER TABLE memories
+            ADD COLUMN IF NOT EXISTS valid_as_of DATE DEFAULT NULL;
+        """)
+        await conn.execute("""
+            ALTER TABLE memories
+            ADD COLUMN IF NOT EXISTS valid_until DATE DEFAULT NULL;
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_memories_active_fact_key
+            ON memories (fact_key)
+            WHERE is_active = TRUE AND fact_key IS NOT NULL;
+        """)
         await conn.execute("""
             DO $$ BEGIN
                 IF NOT EXISTS (

@@ -270,7 +270,7 @@ async def health_check():
 
     return {
         "status": "running",
-        "gateway": "Pawwake v4.2.0",
+        "gateway": "Pawwake v4.2.1",
         "system_prompt_loaded": len(resolved_system_prompt) > 0,
         "system_prompt_length": len(resolved_system_prompt),
         "database_enabled": shared.DATABASE_ENABLED,
@@ -886,24 +886,45 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
         else:
             print(f"📦 分区模式: DB历史{len(db_msgs)}条 + 客户端消息{len(client_new_msgs)}条")
 
-        partition_prompt = resolved_system_prompt
-        if shared.memory_injection_enabled():
-            partition_prompt = (resolved_system_prompt or "") + partition_engine.MEMORY_USAGE_GUIDE
-        # 保留客户端自带的 system（工具说明等），拼接到网关 prompt 之后，
-        # 与非分区路径的行为对齐（前端 system 稳定时不影响 BP1 缓存命中）
+        # 保留客户端自带的 system（工具说明等），并把常驻记忆移入稳定前缀缓存区（BP1），
+        # 与心跳路径共用同一拼装函数；末尾动态区强制 include_pinned=False，严防首尾重复注入。
         client_system_text = partition_engine._extract_client_system_text(messages)
         captured_client_system_text = client_system_text
-        if client_system_text:
-            partition_prompt = ((partition_prompt or "") + "\n\n" + client_system_text).strip()
+        pinned_prefix_text, pinned_ids = await memory_pipeline.build_pinned_memories_prefix_text()
+        partition_prompt = partition_engine.assemble_partition_system_prompt(
+            resolved_system_prompt,
+            client_system_text=client_system_text,
+            pinned_prefix_text=pinned_prefix_text,
+        )
         try:
             clean_user_query = partition_engine.strip_ui_state_suffix(user_message)
+            dynamic_budget = shared.DYNAMIC_INJECTION_BUDGET_CHARS
+            recall_diag = {
+                "req_id": req_id,
+                "session_id": session_id,
+                "query_preview": (clean_user_query or "")[:80],
+                "budget_chars": dynamic_budget,
+                "conversation_fragments": 0,
+                "conversation_chars": 0,
+            }
+            conv_max_chars = (
+                max(0, (dynamic_budget // 2) - 100) if dynamic_budget >= 400 else (dynamic_budget // 2)
+            ) if dynamic_budget > 0 else 0
             recall_result = await memory_pipeline.build_conversation_recall_text(
                 clean_user_query,
                 session_id,
                 recall_history,
+                max_chars=conv_max_chars,
             )
             conversation_recall_text, pending_fragment_ids = recall_result[:2]
             recalled_message_ids = recall_result[2] if len(recall_result) > 2 else []
+            recall_diag["conversation_fragments"] = len(pending_fragment_ids)
+            recall_diag["conversation_chars"] = len(conversation_recall_text)
+            if dynamic_budget > 0:
+                conv_len = len(conversation_recall_text)
+                mem_budget = max(0, dynamic_budget - conv_len)
+            else:
+                mem_budget = 0
 
             async def build_session_memory_text(message: str):
                 return await memory_pipeline.build_memory_text(
@@ -912,6 +933,10 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                     pending_memory_ids,
                     pending_reminder_claims,
                     recalled_message_ids,
+                    include_pinned=False,
+                    preloaded_pinned_ids=pinned_ids,
+                    max_retrieved_chars=mem_budget,
+                    diag_out=recall_diag,
                 )
 
             messages = await partition_engine.build_partitioned_messages(
@@ -923,6 +948,14 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                 build_session_memory_text,
                 secret_hand_hint=secret_hand_hint,
             )
+            if user_message and (shared.memory_injection_enabled() or shared.CONVERSATION_RECALL_ENABLED):
+                if "gate" not in recall_diag:
+                    recall_diag["gate"] = (
+                        "跳过(轻消息)"
+                        if (shared.TRIVIAL_MESSAGE_GATE_ENABLED and memory_pipeline.is_trivial_message(clean_user_query))
+                        else "放行"
+                    )
+                memory_pipeline.record_recall_explain(recall_diag, emit_log=True)
         except Exception as e:
             print(f"❌ 分区缓存不可用：读取轮转状态失败: {e}")
             await _release_reminder_claims(pending_reminder_claims)

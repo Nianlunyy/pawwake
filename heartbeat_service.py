@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+import memory_pipeline
 import partition_engine
 import shared
 import thought_guard
@@ -1502,12 +1503,15 @@ async def _run_heartbeat_tick_locked(
     )
 
     resolved_system_prompt = await shared.get_system_prompt()
-    partition_prompt = resolved_system_prompt
-    if shared.memory_injection_enabled():
-        partition_prompt = (resolved_system_prompt or "") + partition_engine.MEMORY_USAGE_GUIDE
     client_system_text = (envelope.get("client_system_text") or "").strip()
-    if client_system_text:
-        partition_prompt = ((partition_prompt or "") + "\n\n" + client_system_text).strip()
+    pinned_prefix_text = ""
+    if shared.CACHE_PARTITION_ENABLED:
+        pinned_prefix_text, _ = await memory_pipeline.build_pinned_memories_prefix_text()
+    partition_prompt = partition_engine.assemble_partition_system_prompt(
+        resolved_system_prompt,
+        client_system_text=client_system_text,
+        pinned_prefix_text=pinned_prefix_text,
+    )
 
     db_msgs = await _load_partition_history_for_heartbeat(session_id)
     if shared.CACHE_PARTITION_ENABLED:

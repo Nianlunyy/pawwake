@@ -1,8 +1,10 @@
 """Partition-cache message assembly and summary rotation."""
 
+import asyncio
 import json
 import os
 import re
+import weakref
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -15,6 +17,51 @@ from db import memories as db_memories
 # ============================================================
 # 分区缓存（Partition Cache）
 # ============================================================
+
+_SESSION_ROTATION_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+_MAX_TRACKED_SESSION_LOCKS = 256
+
+
+def _get_session_rotation_lock(session_id: str) -> asyncio.Lock:
+    """获取当前事件循环下按 session_id 隔离的分区轮转互斥锁（防并发连发重复摘要）。"""
+    loop = asyncio.get_running_loop()
+    locks = _SESSION_ROTATION_LOCKS.get(loop)
+    if locks is None:
+        locks = {}
+        _SESSION_ROTATION_LOCKS[loop] = locks
+    lock = locks.get(session_id)
+    if lock is None:
+        if len(locks) >= _MAX_TRACKED_SESSION_LOCKS:
+            idle_keys = [k for k, v in locks.items() if not v.locked()]
+            for k in idle_keys[: max(1, len(locks) - _MAX_TRACKED_SESSION_LOCKS // 2)]:
+                locks.pop(k, None)
+        lock = asyncio.Lock()
+        locks[session_id] = lock
+    return lock
+
+
+def assemble_partition_system_prompt(
+    resolved_system_prompt: str,
+    client_system_text: str = "",
+    pinned_prefix_text: str = "",
+) -> str:
+    """统一拼装分区缓存稳定前缀（主对话与心跳共用，保证字节一致以守住 BP1 前缀缓存）。
+
+    顺序：人设 +（记忆用法指引）+ 客户端静态 system + 常驻记忆（<pinned_memories>）。
+    """
+    prompt = resolved_system_prompt or ""
+    if shared.memory_injection_enabled():
+        prompt = prompt + MEMORY_USAGE_GUIDE
+    client_sys = (client_system_text or "").strip()
+    if client_sys:
+        prompt = (prompt + "\n\n" + client_sys).strip()
+    pinned_block = (pinned_prefix_text or "").strip()
+    if pinned_block:
+        prompt = (prompt + "\n\n" + pinned_block).strip()
+    return prompt
+
 
 def _is_anthropic_model(model: str) -> bool:
     """判断是否为 Anthropic Claude 系列模型（只有 Claude 支持 cache_control）"""
@@ -1035,28 +1082,25 @@ async def build_partitioned_messages(
         )
 
     # 计算A/B区（按逻辑轮切片）
-    a_end_round = a_start_round + X
+    def _slice_zones(cur_a_start: int):
+        cur_a_end = cur_a_start + X
+        # 保护：如果最新一轮仍在等待工具结果（未闭合），强制把它排除在A区之外，
+        # 不管 a_start_round 算出来的边界落在哪里——避免正在进行中的工具调用
+        # 被误划进候选摘要区、被剥离 tool_calls/tool 内容，导致模型看不到自己的搜索历史，
+        # 反复重新发起搜索（区别于 MIN_B_ROUNDS_FLOOR：那个防的是追赶式轮转掏空B区，
+        # 这个防的是B区自然处于低谷期时，正好撞上进行中的工具调用）。
+        if history and cur_a_end >= total_rounds:
+            last_msg = history[-1]
+            round_pending_tool = last_msg.get('role') != 'assistant' or bool(last_msg.get('tool_calls'))
+            if round_pending_tool and total_rounds > 0:
+                cur_a_end = max(cur_a_start, total_rounds - 1)
+        a_groups = rounds[cur_a_start : cur_a_end]
+        b_groups = rounds[cur_a_end :]
+        a_list = [msg for rnd in a_groups for msg in rnd]
+        b_list = [msg for rnd in b_groups for msg in rnd]
+        return cur_a_end, a_groups, b_groups, a_list, b_list, len(b_groups)
 
-    # 保护：如果最新一轮仍在等待工具结果（未闭合），强制把它排除在A区之外，
-    # 不管 a_start_round 算出来的边界落在哪里——避免正在进行中的工具调用
-    # 被误划进候选摘要区、被剥离 tool_calls/tool 内容，导致模型看不到自己的搜索历史，
-    # 反复重新发起搜索（区别于 MIN_B_ROUNDS_FLOOR：那个防的是追赶式轮转掏空B区，
-    # 这个防的是B区自然处于低谷期时，正好撞上进行中的工具调用）。
-    if history and a_end_round >= total_rounds:
-        last_msg = history[-1]
-        round_pending_tool = last_msg.get('role') != 'assistant' or bool(last_msg.get('tool_calls'))
-        if round_pending_tool and total_rounds > 0:
-            a_end_round = max(a_start_round, total_rounds - 1)
-
-    a_round_groups = rounds[a_start_round : a_end_round]
-    b_round_groups = rounds[a_end_round :]
-    a_msgs = [msg for rnd in a_round_groups for msg in rnd]
-    b_msgs = [msg for rnd in b_round_groups for msg in rnd]
-    b_rounds_count = len(b_round_groups)
-
-    # 折叠失败要能整份退回：进循环前把摘要和滑窗留底
-    orig_summary_parts = list(summary_parts)
-    orig_a_start_round = a_start_round
+    a_end_round, a_round_groups, b_round_groups, a_msgs, b_msgs, b_rounds_count = _slice_zones(a_start_round)
 
     rotation_count = 0
     max_rotations = CACHE_MAX_ROTATIONS if shared.CACHE_PARTITION_TRIGGER == "time" else 999
@@ -1064,53 +1108,64 @@ async def build_partitioned_messages(
     # 防止 time 模式下深度历史+连续快速请求导致 a_start_round 追到没有余量，
     # 把正在进行中（尤其是等待工具结果）的当前轮次误划进A区，被剥离tool_calls/tool内容。
     MIN_B_ROUNDS_FLOOR = 1
-    while (
+
+    # 双重检查按 session 加锁：正常非轮转轮次走零锁快路径；
+    # 命中轮转条件时串行化并重读最新 DB 状态，防止连发/双端并发导致重复摘要与状态覆盖。
+    if (
         allow_rotation
         and _should_rotate(b_rounds_count, X, a_msgs)
-        and rotation_count < max_rotations
         and (total_rounds - (a_start_round + X)) >= MIN_B_ROUNDS_FLOOR
     ):
-        rotation_count += 1
-        trigger_info = f"B区{b_rounds_count}轮 >= X={X}" if shared.CACHE_PARTITION_TRIGGER != "time" else f"A区末条消息超出{shared.CACHE_PARTITION_WINDOW}分钟窗口"
-        print(f"🔄 轮转#{rotation_count}: session={session_id}, {trigger_info}")
+        async with _get_session_rotation_lock(session_id):
+            state = await db_conversations.get_session_cache_state(session_id)
+            summary_parts = list(state['summary_parts'])
+            a_start_round = state['a_start_round']
+            a_end_round, a_round_groups, b_round_groups, a_msgs, b_msgs, b_rounds_count = _slice_zones(a_start_round)
 
-        new_summary = await generate_summary(a_msgs, session_id)
-        if new_summary:
-            summary_parts.append(new_summary)
-        elif shared.CACHE_SUMMARY_MODEL:
-            # 配置了摘要模型但生成失败（网络/空content等）：中止本次轮转不推进滑窗，
-            # A区消息保留在上下文里，下次请求重试。只有纯轮转模式（模型留空）才无摘要直接滑出。
-            rotation_count -= 1
-            print(f"⚠️ 摘要生成失败，本次轮转中止，下次请求重试（A区消息未丢失）")
-            break
+            # 折叠失败要能整份退回：进循环前把摘要和滑窗留底
+            orig_summary_parts = list(summary_parts)
+            orig_a_start_round = a_start_round
 
-        a_start_round += X
-        a_end_round = a_start_round + X
-        a_round_groups = rounds[a_start_round : a_end_round]
-        b_round_groups = rounds[a_end_round :]
-        a_msgs = [msg for rnd in a_round_groups for msg in rnd]
-        b_msgs = [msg for rnd in b_round_groups for msg in rnd]
-        b_rounds_count = len(b_round_groups)
+            while (
+                _should_rotate(b_rounds_count, X, a_msgs)
+                and rotation_count < max_rotations
+                and (total_rounds - (a_start_round + X)) >= MIN_B_ROUNDS_FLOOR
+            ):
+                rotation_count += 1
+                trigger_info = (
+                    f"B区{b_rounds_count}轮 >= X={X}"
+                    if shared.CACHE_PARTITION_TRIGGER != "time"
+                    else f"A区末条消息超出{shared.CACHE_PARTITION_WINDOW}分钟窗口"
+                )
+                print(f"🔄 轮转#{rotation_count}: session={session_id}, {trigger_info}")
 
-    if rotation_count > 0:
-        # 同一次请求里先轮转再折叠，两次模型调用都在事务外；全部成功才一次落库
-        folded = await fold_summary_parts(summary_parts, protected_tail=rotation_count)
-        if folded is None:
-            print(f"⚠️ 摘要折叠失败，本次{rotation_count}次轮转整份丢弃，状态不推进，下次请求重试（A区消息未丢失）")
-            summary_parts = orig_summary_parts
-            a_start_round = orig_a_start_round
-            a_end_round = a_start_round + X
-            a_round_groups = rounds[a_start_round : a_end_round]
-            b_round_groups = rounds[a_end_round :]
-            a_msgs = [msg for rnd in a_round_groups for msg in rnd]
-            b_msgs = [msg for rnd in b_round_groups for msg in rnd]
-            b_rounds_count = len(b_round_groups)
-            rotation_count = 0
-        else:
-            summary_parts = folded
-            await db_conversations.save_session_cache_state(session_id, summary_parts, a_start_round)
-            summary_total = sum(len(p) for p in summary_parts)
-            print(f"🔄 轮转完成(共{rotation_count}次): 摘要{len(summary_parts)}段/{summary_total}字, A区{len(a_msgs)}条, B区{len(b_msgs)}条")
+                new_summary = await generate_summary(a_msgs, session_id)
+                if new_summary:
+                    summary_parts.append(new_summary)
+                elif shared.CACHE_SUMMARY_MODEL:
+                    # 配置了摘要模型但生成失败（网络/空content等）：中止本次轮转不推进滑窗，
+                    # A区消息保留在上下文里，下次请求重试。只有纯轮转模式（模型留空）才无摘要直接滑出。
+                    rotation_count -= 1
+                    print(f"⚠️ 摘要生成失败，本次轮转中止，下次请求重试（A区消息未丢失）")
+                    break
+
+                a_start_round += X
+                a_end_round, a_round_groups, b_round_groups, a_msgs, b_msgs, b_rounds_count = _slice_zones(a_start_round)
+
+            if rotation_count > 0:
+                # 同一次请求里先轮转再折叠，两次模型调用都在事务外；全部成功才一次落库
+                folded = await fold_summary_parts(summary_parts, protected_tail=rotation_count)
+                if folded is None:
+                    print(f"⚠️ 摘要折叠失败，本次{rotation_count}次轮转整份丢弃，状态不推进，下次请求重试（A区消息未丢失）")
+                    summary_parts = orig_summary_parts
+                    a_start_round = orig_a_start_round
+                    a_end_round, a_round_groups, b_round_groups, a_msgs, b_msgs, b_rounds_count = _slice_zones(a_start_round)
+                    rotation_count = 0
+                else:
+                    summary_parts = folded
+                    await db_conversations.save_session_cache_state(session_id, summary_parts, a_start_round)
+                    summary_total = sum(len(p) for p in summary_parts)
+                    print(f"🔄 轮转完成(共{rotation_count}次): 摘要{len(summary_parts)}段/{summary_total}字, A区{len(a_msgs)}条, B区{len(b_msgs)}条")
 
     # 拼装messages
     result = []

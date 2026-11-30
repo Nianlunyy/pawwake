@@ -1,7 +1,9 @@
 """Shared configuration and mutable runtime state for Pawwake."""
 
+import asyncio
 import logging
 import os
+import weakref
 
 from fastapi.templating import Jinja2Templates
 
@@ -65,6 +67,46 @@ MEMORY_SEEN_TTL_HOURS = max(
     float(os.getenv("MEMORY_SEEN_TTL_HOURS", "6")),
 )
 
+# 短期 seen 软降权系数（0 = 退回旧的硬屏蔽，(0, 1] = 仅对排序分乘以该系数沉到队尾，地板分按原分判定）
+MEMORY_SOFT_SEEN_DECAY = max(
+    0.0,
+    min(1.0, float(os.getenv("MEMORY_SOFT_SEEN_DECAY", "0.15"))),
+)
+
+# 召回多路融合：是否开启 RRF（Reciprocal Rank Fusion），以及平滑常数 k
+MEMORY_RRF_ENABLED = os.getenv("MEMORY_RRF_ENABLED", "true").lower() == "true"
+MEMORY_RRF_K = max(1, int(os.getenv("MEMORY_RRF_K", "60")))
+
+# 召回多样性去重（MMR/近重复过滤）相似度阈值；0 = 关闭
+MEMORY_MMR_SIMILARITY_THRESHOLD = max(
+    0.0,
+    min(1.0, float(os.getenv("MEMORY_MMR_SIMILARITY_THRESHOLD", "0.72"))),
+)
+
+# 高频易变状态的有限 fact_key 白名单（严禁后台提取模型自由发散造词，白名单外一律丢弃置空）
+ALLOWED_FACT_KEYS = frozenset({
+    "state:health",         # 当前身体症状/健康/用药状态
+    "state:sleep_schedule", # 当前作息与睡眠状态
+    "state:mood_phase",     # 近期持续情绪阶段或压力源（非单句瞬时情绪）
+    "state:work_focus",     # 当前主力工作/学习/项目重心
+    "state:location_trip",  # 当前所在城市/居住/出差旅行状态
+    "pref:diet",            # 当前饮食口味偏好或阶段性忌口
+    "pref:drink",           # 当前常喝饮品偏好
+    "pref:routine",         # 当前日常习惯/运动/娱乐追更偏好
+    "plan:near_term",       # 近期明确推进中的计划或目标
+    "relation:family_pet",  # 家人/宠物/身边重要人的当前近况
+})
+
+
+def normalize_fact_key(value) -> str | None:
+    """校验并规范化 fact_key；非白名单值一律返回 None。"""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    if cleaned in ALLOWED_FACT_KEYS:
+        return cleaned
+    return None
+
 # 原文召回完整覆盖提取证据时，是否跳过对应的一层碎片记忆。
 MEMORY_SOURCE_DEDUPE_ENABLED = os.getenv(
     "MEMORY_SOURCE_DEDUPE_ENABLED", "false"
@@ -78,6 +120,37 @@ CONVERSATION_SEEN_TTL_HOURS = max(
     0.0,
     float(os.getenv("CONVERSATION_SEEN_TTL_HOURS", "6")),
 )
+
+# 轻消息门控：对纯寒暄/单字确认/纯表情标点跳过动态记忆与原文召回（到期提醒豁免）
+TRIVIAL_MESSAGE_GATE_ENABLED = os.getenv(
+    "TRIVIAL_MESSAGE_GATE_ENABLED", "true"
+).lower() == "true"
+
+# 末尾动态注入区（普通检索记忆 + 历史对话片段）合计字符硬上限；0 = 不限制。
+# 常驻记忆（移入前缀缓存）与到期提醒不计入此预算。
+DYNAMIC_INJECTION_BUDGET_CHARS = max(
+    0,
+    int(os.getenv("DYNAMIC_INJECTION_BUDGET_CHARS", "1200")),
+)
+
+# 后台异步重任务（记忆提取、向量补算、整理草稿）并发上限，防 Render 免费层 512MB 内存尖峰。
+BACKGROUND_TASK_MAX_CONCURRENCY = max(
+    1,
+    int(os.getenv("BACKGROUND_TASK_MAX_CONCURRENCY", "2")),
+)
+_background_task_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]]" = weakref.WeakKeyDictionary()
+
+
+def get_background_task_semaphore() -> asyncio.Semaphore:
+    """获取当前事件循环绑定的后台重任务并发信号量。"""
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(BACKGROUND_TASK_MAX_CONCURRENCY))
+    cached = _background_task_semaphores.get(loop)
+    if cached is not None and cached[0] == limit:
+        return cached[1]
+    sem = asyncio.Semaphore(limit)
+    _background_task_semaphores[loop] = (limit, sem)
+    return sem
 
 # 记忆提取间隔（0 = 禁用自动提取，1 = 每轮提取，N = 每 N 轮提取一次）
 MEMORY_EXTRACT_INTERVAL = int(os.getenv("MEMORY_EXTRACT_INTERVAL", "1"))
@@ -205,9 +278,15 @@ SETTINGS_TYPES = {
     "MEMORY_ENABLED": lambda value: _parse_bool(value),
     "MAX_MEMORIES_INJECT": int,
     "MEMORY_SEEN_TTL_HOURS": lambda value: max(0.0, float(value)),
+    "MEMORY_SOFT_SEEN_DECAY": lambda value: max(0.0, min(1.0, float(value))),
+    "MEMORY_RRF_ENABLED": lambda value: _parse_bool(value),
+    "MEMORY_RRF_K": lambda value: max(1, int(value)),
+    "MEMORY_MMR_SIMILARITY_THRESHOLD": lambda value: max(0.0, min(1.0, float(value))),
     "MEMORY_SOURCE_DEDUPE_ENABLED": lambda value: _parse_bool(value),
     "MAX_CONVERSATIONS_INJECT": int,
     "CONVERSATION_SEEN_TTL_HOURS": lambda value: max(0.0, float(value)),
+    "TRIVIAL_MESSAGE_GATE_ENABLED": lambda value: _parse_bool(value),
+    "DYNAMIC_INJECTION_BUDGET_CHARS": lambda value: max(0, int(value)),
     "MEMORY_EXTRACT_INTERVAL": int,
     "CACHE_PARTITION_ENABLED": lambda value: _parse_bool(value),
     "CACHE_PARTITION_X": int,

@@ -1,6 +1,8 @@
 """Memory injection, conversation recall, and background extraction."""
 
+import collections
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
 import shared
@@ -21,6 +23,225 @@ from memory_extractor import extract_memories
 # 发送期间每隔 RENEW 秒延长时限，进程崩溃后则由下一次请求重新处理
 REMINDER_LEASE_SECONDS = 330
 REMINDER_LEASE_RENEW_SECONDS = 100
+RETRIEVED_MEMORY_MAX_CHARS = 300
+
+# ============================================================
+# P1: 有界召回诊断环形队列 + 可见 Render 日志格式化（零 DB 膨胀、零内存泄漏）
+# ============================================================
+
+_RECALL_EXPLAIN_LOG: "collections.deque[dict]" = collections.deque(maxlen=50)
+
+
+def record_recall_explain(entry: dict, *, emit_log: bool = True) -> dict:
+    """记录一轮召回诊断到有界内存队列，并可选打印一行结构化可见日志。"""
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        **dict(entry or {}),
+    }
+    _RECALL_EXPLAIN_LOG.append(record)
+    if emit_log:
+        print(format_recall_explain_log_line(record))
+    return record
+
+
+def get_recent_recall_explains(limit: int = 50) -> list[dict]:
+    """返回最近召回诊断记录（最新在前）。"""
+    safe_limit = max(1, min(50, int(limit)))
+    return list(reversed(_RECALL_EXPLAIN_LOG))[:safe_limit]
+
+
+def format_recall_explain_log_line(entry: dict) -> str:
+    """格式化为单行紧凑可见日志，便于 Render 日志直接排查。"""
+    req_id = entry.get("req_id") or "-"
+    gate = entry.get("gate") or "放行"
+    due_count = int(entry.get("due_count") or 0)
+    if gate == "跳过(轻消息)":
+        return (
+            f"🧭 req={req_id} 召回诊断: 门控={gate} | 提醒={due_count}条 | 记忆=0 | 对话=0"
+        )
+
+    parts = [f"🧭 req={req_id} 召回诊断: 门控={gate}"]
+    time_win = entry.get("time_window") or ""
+    if time_win:
+        parts.append(f"时间窗={time_win}")
+    fusion = entry.get("fusion") or ""
+    if fusion:
+        parts.append(f"融合={fusion.upper()}")
+
+    raw_cand = int(entry.get("raw_candidates") or 0)
+    soft_cnt = len(entry.get("soft_seen_downweighted") or [])
+    exp_cnt = len(entry.get("expired_downweighted") or [])
+    mmr_cnt = len(entry.get("mmr_filtered") or [])
+    rerank_in = entry.get("rerank_in")
+    mem_ids = entry.get("injected_memory_ids") or []
+    mem_chars = int(entry.get("memory_chars") or 0)
+    mem_steps = [f"初筛{raw_cand}"]
+    if soft_cnt:
+        mem_steps.append(f"软降权{soft_cnt}")
+    if exp_cnt:
+        mem_steps.append(f"过期降权{exp_cnt}")
+    if mmr_cnt:
+        mem_steps.append(f"MMR滤{mmr_cnt}")
+    if rerank_in is not None:
+        mem_steps.append(f"重排留{len(mem_ids)}/{rerank_in}")
+    else:
+        mem_steps.append(f"留{len(mem_ids)}")
+    parts.append(f"记忆: {'→'.join(mem_steps)} ({mem_chars}字, ids={mem_ids})")
+
+    conv_count = int(entry.get("conversation_fragments") or 0)
+    conv_chars = int(entry.get("conversation_chars") or 0)
+    parts.append(f"对话: {conv_count}段 ({conv_chars}字)")
+
+    total_chars = mem_chars + conv_chars
+    budget = int(entry.get("budget_chars") or 0)
+    if budget > 0:
+        parts.append(f"合计{total_chars}/{budget}字")
+    else:
+        parts.append(f"合计{total_chars}字")
+    if due_count:
+        parts.append(f"提醒={due_count}条")
+    return " | ".join(parts)
+
+# ============================================================
+# 轻消息门控（严禁按字数一刀切；仅精确白名单/正则拦截纯寒暄、单字确认、纯语气词与表情标点）
+# ============================================================
+
+_TRIVIAL_WORD_CHAR_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_TRIVIAL_PURE_FILLER_RE = re.compile(
+    r"^[嗯哦噢啊呀哇呃额唔哈呵嘿嘻呜嘤哼唉哎诶欸喔呐啦咯嘛]+$"
+)
+_TRIVIAL_VOCATIVES = (
+    "宝宝", "宝贝", "老公", "老婆", "亲爱的", "亲爱", "阿澈", "阿狸", "狸宝",
+)
+_TRIVIAL_STANDALONE_ZH = frozenset({
+    # 单字/短确认与应答
+    "好", "好的", "好哒", "好呀", "好滴", "好嘞", "好吧", "好的呀", "好的呢", "好噢", "好哦",
+    "行", "行吧", "行呀", "行哒", "可以", "可以的", "可以呀", "中", "成",
+    "是", "是的", "是呀", "是哒", "对", "对呀", "对的", "对哒", "对哦", "没错",
+    "懂了", "明白了", "明白", "知道了", "知道啦", "收到", "了解", "了解了",
+    "嗯", "嗯嗯", "嗯呐", "嗯哼", "哦", "哦哦", "噢", "噢噢", "啊", "啊啊",
+    "没事", "没事儿", "没事啦", "没关系", "不客气", "不用谢", "谢谢", "谢啦", "多谢",
+    "辛苦了", "辛苦啦", "加油", "加油呀", "棒", "真棒", "好棒", "厉害", "牛",
+    # 纯笑声与语气词
+    "哈哈", "哈哈哈", "哈哈哈哈", "呵呵", "嘿嘿", "嘻嘻", "呜呜", "嘤嘤",
+    # 纯寒暄 / 告别 / 亲昵动作词（仅整句匹配时拦截）
+    "早", "早安", "早上好", "午安", "中午好", "下午好", "晚上好",
+    "晚安", "晚安安", "安安", "睡啦", "晚安啦", "早安啦",
+    "拜", "拜拜", "再见", "回见", "回头见", "一会见", "回头聊", "晚点聊", "明天见",
+    "抱抱", "贴贴", "亲亲", "摸摸", "蹭蹭", "乖", "乖乖", "么么", "么么哒",
+})
+_TRIVIAL_VOCATIVE_GREETINGS = frozenset({
+    "早", "早安", "早上好", "午安", "中午好", "下午好", "晚上好",
+    "晚安", "晚安安", "安安", "拜", "拜拜", "再见", "回见", "回头见", "一会见",
+    "回头聊", "晚点聊", "明天见", "抱抱", "贴贴", "亲亲", "摸摸", "蹭蹭",
+    "乖", "乖乖", "么么", "么么哒", "谢谢", "谢啦", "多谢", "辛苦了", "辛苦啦",
+    "好的", "好哒", "好呀", "收到", "知道了", "明白", "加油",
+})
+_TRIVIAL_TRAILING_PARTICLES_RE = re.compile(r"[呀啦哦呢嘛哒咯哈啊吧呐喔]+$")
+_TRIVIAL_EN = frozenset({
+    "ok", "okay", "k", "kk", "yes", "yep", "yeah", "yup", "no", "nope",
+    "nice", "cool", "great", "wow", "lol", "lmao", "haha", "hahaha", "hehe",
+    "thx", "thanks", "ty", "bye", "byebye", "goodnight", "gn", "gm",
+    "morning", "mua", "hmm", "uh", "oh", "ah", "mhm",
+})
+
+
+def is_trivial_message(message: str) -> bool:
+    """判断用户消息是否为纯寒暄、单字确认、纯语气词或纯表情标点。
+
+    严格禁止按字数一刀切：任何包含实词的极短消息（如“头疼”“冷”“鼻子又麻了”）
+    必须返回 False 放行检索。
+    """
+    if not isinstance(message, str):
+        return True
+    cleaned = db_search.CUPLIVO_TIMESTAMP_SUFFIX_PATTERN.sub(
+        "",
+        db_search.TIMESTAMP_PATTERN.sub("", message),
+    ).strip()
+    if not cleaned:
+        return True
+
+    # 提取中英文与数字实字片段；若全文只剩标点、空白和 emoji，直接判定为轻消息
+    word_chunks = _TRIVIAL_WORD_CHAR_RE.findall(cleaned)
+    if not word_chunks:
+        return True
+
+    joined_lower = " ".join(word_chunks).lower().strip()
+    compact_lower = "".join(word_chunks).lower().strip()
+
+    # 英文纯确认/寒暄（允许同一词重复，如 "ok ok"、"haha haha"）
+    if all(chunk.isascii() and chunk.isalpha() for chunk in word_chunks):
+        if joined_lower in _TRIVIAL_EN or compact_lower in _TRIVIAL_EN:
+            return True
+        if all(chunk.lower() in _TRIVIAL_EN for chunk in word_chunks) and len(word_chunks) <= 3:
+            return True
+        return False
+
+    # 含数字则不视为纯寒暄（如日期/时间/编号等）
+    if any(ch.isdigit() for ch in compact_lower):
+        return False
+
+    # 纯重复语气词/笑声（如 "嗯嗯嗯"、"哈哈哈哈哈"、"哦哦"）
+    if _TRIVIAL_PURE_FILLER_RE.fullmatch(compact_lower):
+        return True
+
+    # 精确匹配独立白名单（或去尾语气助词后命中白名单，如 "晚安呀"、"抱抱嘛"）
+    if compact_lower in _TRIVIAL_STANDALONE_ZH:
+        return True
+    stripped_particle = _TRIVIAL_TRAILING_PARTICLES_RE.sub("", compact_lower)
+    if stripped_particle and stripped_particle in _TRIVIAL_STANDALONE_ZH:
+        return True
+
+    # 仅在「称呼 + 精确寒暄/告别/亲昵词」或「精确寒暄/告别/亲昵词 + 称呼」完整匹配时放行跳过
+    for voc in _TRIVIAL_VOCATIVES:
+        if compact_lower.startswith(voc):
+            rest = compact_lower[len(voc):]
+            rest_no_p = _TRIVIAL_TRAILING_PARTICLES_RE.sub("", rest)
+            if rest in _TRIVIAL_VOCATIVE_GREETINGS or (rest_no_p and rest_no_p in _TRIVIAL_VOCATIVE_GREETINGS):
+                return True
+        if compact_lower.endswith(voc):
+            head = compact_lower[:-len(voc)]
+            head_no_p = _TRIVIAL_TRAILING_PARTICLES_RE.sub("", head)
+            if head in _TRIVIAL_VOCATIVE_GREETINGS or (head_no_p and head_no_p in _TRIVIAL_VOCATIVE_GREETINGS):
+                return True
+
+    return False
+
+
+def _memory_snippet(content: str, terms: list[str], max_chars: int = RETRIEVED_MEMORY_MAX_CHARS) -> str:
+    if len(content) <= max_chars:
+        return content
+    words = {term.lower() for term in terms if len(term) >= 2}
+    sentences = re.split(
+        r"(?<=[。！？；\n])|(?=①|②|③|④|⑤|⑥|⑦|⑧|⑨|⑩|\(\d+\))",
+        content,
+    )
+    scored = []
+    position = 0
+    for sentence in sentences:
+        if sentence.strip():
+            lowered = sentence.lower()
+            scored.append((sum(word in lowered for word in words), position, sentence))
+        position += len(sentence)
+    if not scored:
+        return content[:max_chars] + "…"
+    scored.sort(key=lambda item: -item[0])
+    picked = []
+    total = 0
+    for _score, position, sentence in scored:
+        if total + len(sentence) > max_chars and picked:
+            break
+        picked.append((position, sentence))
+        total += len(sentence)
+    snippet = "".join(sentence for _, sentence in sorted(picked)).strip()[:max_chars]
+    return snippet + ("…" if len(content) > len(snippet) else "")
+
+
+def _snippet_memories(memories: list, terms: list[str]) -> list:
+    return [
+        {**dict(memory), "content": _memory_snippet(memory.get("content", ""), terms)}
+        for memory in memories
+    ]
 
 
 def _local_minute_text(dt) -> str:
@@ -84,21 +305,43 @@ async def _search_memories_for_injection(
     limit: int,
     exclude_ids: list = None,
     recalled_message_ids: list = None,
+    *,
+    soft_seen_ids: list = None,
+    diag_out: dict | None = None,
 ) -> list:
     if limit <= 0:
         return []
 
     async def search(search_limit: int):
-        kwargs = {"limit": search_limit, "exclude_ids": exclude_ids}
+        kwargs = {
+            "limit": search_limit,
+            "exclude_ids": exclude_ids,
+            "include_mode": True,
+            "include_keywords": True,
+            "include_diag": True,
+        }
+        if soft_seen_ids:
+            kwargs["soft_seen_ids"] = soft_seen_ids
         if recalled_message_ids is not None:
             kwargs["recalled_message_ids"] = recalled_message_ids
-        return await db_memories.search_memories(user_message, **kwargs) or []
+        output = await db_memories.search_memories(user_message, **kwargs)
+        if isinstance(output, dict):
+            results = output.get("results") or []
+            keywords = output.get("keywords") or []
+            if diag_out is not None and isinstance(output.get("diag"), dict):
+                diag_out.update(output["diag"])
+        else:
+            results = output or []
+            keywords = []
+        return _snippet_memories(results, keywords)
 
     model = shared.RERANK_MODEL
     if shared.MEMORY_RERANK_ENABLED and model:
         candidates = await search(recall_rerank.POOL)
         if not candidates:
             return []
+        if diag_out is not None:
+            diag_out["rerank_in"] = len(candidates)
         picked = await recall_rerank.rerank(
             model, user_message, candidates, "memory"
         )
@@ -125,20 +368,75 @@ def _memory_lines(memories: list) -> str:
     )
 
 
+def format_pinned_memories_block(pinned: list) -> str:
+    """将常驻记忆格式化为稳定的 <pinned_memories> 前缀块（全文不截断）。"""
+    if not pinned:
+        return ""
+    return (
+        "<pinned_memories>\n以下是用户设为常驻的记忆，供持续保持一致：\n"
+        + _memory_lines(pinned)
+        + "\n</pinned_memories>"
+    )
+
+
+async def build_pinned_memories_prefix_text() -> tuple[str, set[int]]:
+    """供分区模式构造放入稳定前缀缓存区的常驻记忆文本及对应 ID 集合。"""
+    if not shared.memory_injection_enabled():
+        return "", set()
+    pinned = await _get_pinned_memories_or_empty()
+    pinned_ids = {
+        mem["id"]
+        for mem in pinned
+        if isinstance(mem.get("id"), int) and not isinstance(mem.get("id"), bool)
+    }
+    return format_pinned_memories_block(pinned), pinned_ids
+
+
+def _apply_memory_budget(memories: list, max_chars: int | None) -> list:
+    """按字符硬预算保留靠前的高优先级检索记忆；max_chars <= 0 或 None 时不限制。"""
+    if not memories or not max_chars or max_chars <= 0:
+        return list(memories or [])
+    kept = []
+    used = 0
+    for mem in memories:
+        line = f"- {_memory_date_prefix(mem)}{mem.get('content', '')}"
+        add_len = len(line) + (1 if kept else 0)
+        if kept and used + add_len > max_chars:
+            break
+        if not kept and len(line) > max_chars:
+            prefix = f"- {_memory_date_prefix(mem)}"
+            avail = max(40, max_chars - len(prefix) - 1)
+            trimmed_content = str(mem.get("content", ""))[:avail] + "…"
+            kept.append({**dict(mem), "content": trimmed_content})
+            used = len(prefix) + len(trimmed_content)
+            break
+        kept.append(mem)
+        used += add_len
+    return kept
+
+
 def _memory_date_prefix(mem: dict) -> str:
     if mem.get("remind_at"):
         return f"[提醒 {_local_minute_text(mem['remind_at'])}] "
+    validity_tag = ""
+    v_status = mem.get("validity_status")
+    v_from = mem.get("valid_as_of")
+    v_until = mem.get("valid_until")
+    if v_until and (v_status == "expired" or mem.get("is_active") is False):
+        validity_tag = f"[历史·截至 {str(v_until)[:10]}] "
+    elif v_from and v_status == "future":
+        validity_tag = f"[{str(v_from)[:10]} 起] "
     if mem.get("event_date"):
-        return f"[{str(mem['event_date'])[:10]}] "
+        return f"{validity_tag}[{str(mem['event_date'])[:10]}] "
     if mem.get("created_at"):
         try:
             utc_str = str(mem["created_at"])[:19]
             utc_dt = datetime.strptime(utc_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
             local_dt = utc_dt + timedelta(hours=shared.TIMEZONE_HOURS)
-            return f"[{local_dt.strftime('%Y-%m-%d')}] "
+            return f"{validity_tag}[{local_dt.strftime('%Y-%m-%d')}] "
         except:
-            return f"[{str(mem['created_at'])[:10]}] "
-    return ""
+            return f"{validity_tag}[{str(mem['created_at'])[:10]}] "
+    return validity_tag
 
 
 async def build_system_prompt_with_memories(
@@ -159,14 +457,21 @@ async def build_system_prompt_with_memories(
     due_ids = {mem["id"] for mem in due}
     pinned = _without_ids(await _get_pinned_memories_or_empty(), due_ids)
     remaining = max(0, shared.MAX_MEMORIES_INJECT)
-    searched = _without_ids(
-        await _search_memories_or_empty(
-            user_message,
-            remaining,
-            list(due_ids | {mem["id"] for mem in pinned}),
-        ),
-        due_ids | {mem["id"] for mem in pinned},
-    )
+    if shared.TRIVIAL_MESSAGE_GATE_ENABLED and is_trivial_message(user_message):
+        print("⏭️ 轻消息门控命中，跳过非分区动态记忆检索（到期提醒与常驻照常保留）")
+        searched = []
+    else:
+        searched = _without_ids(
+            await _search_memories_or_empty(
+                user_message,
+                remaining,
+                list(due_ids | {mem["id"] for mem in pinned}),
+            ),
+            due_ids | {mem["id"] for mem in pinned},
+        )
+        budget = shared.DYNAMIC_INJECTION_BUDGET_CHARS
+        if budget > 0:
+            searched = _apply_memory_budget(searched, budget)
     if not due and not pinned and not searched:
         return base_prompt
 
@@ -214,48 +519,115 @@ async def build_memory_text(
     injected_ids: list = None,
     pending_reminder_claims: list = None,
     recalled_message_ids: list = None,
+    *,
+    include_pinned: bool = True,
+    preloaded_pinned_ids=None,
+    max_retrieved_chars: int | None = None,
+    diag_out: dict | None = None,
 ) -> str:
-    """搜索记忆并格式化为注入文本（分区缓存模式用）。"""
+    """搜索记忆并格式化为注入文本（分区缓存模式用）。
+
+    当 include_pinned=False（分区模式已将常驻记忆放入稳定前缀缓存区）时，
+    本函数严禁再次拼接 <pinned_memories>，但仍会将 pinned_ids 排除出动态检索，
+    彻底杜绝首尾重复注入；到期提醒不受轻消息门控与字数预算限制。
+    """
     if not shared.memory_injection_enabled():
+        if diag_out is not None:
+            diag_out.setdefault("gate", "关闭")
         return ""
 
-    # 到期提醒与常驻不受 seen 去重和检索门限影响。
+    # 到期提醒不受轻消息门控、seen 去重和检索门限影响。
     due = await _claim_due_reminders()
     due_ids = {mem["id"] for mem in due}
-    pinned = _without_ids(await _get_pinned_memories_or_empty(), due_ids)
-    pinned_ids = {mem["id"] for mem in pinned}
-    remaining = max(0, shared.MAX_MEMORIES_INJECT)
-    try:
-        excluded_ids = []
-        if session_id and shared.MEMORY_SEEN_TTL_HOURS > 0:
-            excluded_ids = await db_conversations.get_active_seen_memory_ids(
-                session_id,
-                shared.MEMORY_SEEN_TTL_HOURS,
-            )
-        if remaining > 0:
-            searched = await _search_memories_for_injection(
-                user_message,
-                remaining,
-                list(set(excluded_ids) | due_ids | pinned_ids),
-                recalled_message_ids,
-            )
+    if diag_out is not None:
+        diag_out["due_count"] = len(due)
+    if include_pinned:
+        pinned = _without_ids(await _get_pinned_memories_or_empty(), due_ids)
+        pinned_ids = {
+            mem["id"]
+            for mem in pinned
+            if isinstance(mem.get("id"), int) and not isinstance(mem.get("id"), bool)
+        }
+    else:
+        pinned = []
+        if preloaded_pinned_ids is not None:
+            pinned_ids = {
+                mid
+                for mid in preloaded_pinned_ids
+                if isinstance(mid, int) and not isinstance(mid, bool)
+            }
         else:
-            searched = []
-    except Exception as e:
-        print(f"⚠️ 记忆检索失败: {e}")
+            loaded_pinned = await _get_pinned_memories_or_empty()
+            pinned_ids = {
+                mem["id"]
+                for mem in loaded_pinned
+                if isinstance(mem.get("id"), int) and not isinstance(mem.get("id"), bool)
+            }
+
+    remaining = max(0, shared.MAX_MEMORIES_INJECT)
+    skip_dynamic_search = shared.TRIVIAL_MESSAGE_GATE_ENABLED and is_trivial_message(user_message)
+    if skip_dynamic_search:
+        if diag_out is not None:
+            diag_out["gate"] = "跳过(轻消息)"
+        print("⏭️ 轻消息门控命中，跳过动态记忆检索（到期提醒照常保留）")
         searched = []
+    else:
+        if diag_out is not None:
+            diag_out["gate"] = "放行"
+        try:
+            seen_ids = []
+            if session_id and shared.MEMORY_SEEN_TTL_HOURS > 0:
+                seen_ids = await db_conversations.get_active_seen_memory_ids(
+                    session_id,
+                    shared.MEMORY_SEEN_TTL_HOURS,
+                )
+            if remaining > 0:
+                hard_exclude = list(due_ids | pinned_ids)
+                search_kwargs = {}
+                if seen_ids:
+                    if shared.MEMORY_SOFT_SEEN_DECAY > 0.0:
+                        search_kwargs["soft_seen_ids"] = list(seen_ids)
+                    else:
+                        hard_exclude = list(set(hard_exclude) | set(seen_ids))
+                if diag_out is not None:
+                    search_kwargs["diag_out"] = diag_out
+                searched = await _search_memories_for_injection(
+                    user_message,
+                    remaining,
+                    hard_exclude,
+                    recalled_message_ids,
+                    **search_kwargs,
+                )
+            else:
+                searched = []
+        except Exception as e:
+            print(f"⚠️ 记忆检索失败: {e}")
+            searched = []
 
     searched = _without_ids(searched, due_ids | pinned_ids)
+    effective_budget = (
+        shared.DYNAMIC_INJECTION_BUDGET_CHARS
+        if max_retrieved_chars is None
+        else max(0, int(max_retrieved_chars))
+    )
+    if effective_budget > 0 and searched:
+        searched = _apply_memory_budget(searched, effective_budget)
+
+    final_ids = [
+        mem["id"]
+        for mem in searched
+        if isinstance(mem.get("id"), int) and not isinstance(mem.get("id"), bool)
+    ]
+    if diag_out is not None:
+        diag_out["injected_memory_ids"] = final_ids
+        diag_out["memory_chars"] = len(_memory_lines(searched)) if searched else 0
+
     if not due and not pinned and not searched:
         return ""
 
     try:
         if injected_ids is not None:
-            injected_ids.extend(
-                mem["id"]
-                for mem in searched
-                if isinstance(mem.get("id"), int) and not isinstance(mem.get("id"), bool)
-            )
+            injected_ids.extend(final_ids)
 
         blocks = []
         if due:
@@ -264,23 +636,20 @@ async def build_memory_text(
                 + _memory_lines(due)
                 + "\n</due_reminders>"
             )
-        if pinned:
-            blocks.append(
-                "<pinned_memories>\n以下是用户设为常驻的记忆，供持续保持一致：\n"
-                + _memory_lines(pinned)
-                + "\n</pinned_memories>"
-            )
+        if include_pinned and pinned:
+            blocks.append(format_pinned_memories_block(pinned))
         if searched:
             blocks.append(
                 "<retrieved_memories>\n"
-                "以下是网关从过往对话中自动检索的相关记忆，供参考，非用户本次输入：\n"
+                "以下是网关从过往记忆库中自动检索的已确认事实参考（权威事实优先，非用户本次输入）：\n"
                 + _memory_lines(searched)
                 + "\n</retrieved_memories>"
             )
         text = "\n\n".join(blocks)
         # 提醒文本已经构造成功，才交给本次请求负责
         _commit_reminder_claims(pending_reminder_claims, due)
-        print(f"📚 注入了 {len(due)} 条提醒、{len(pinned)} 条常驻、{len(searched)} 条相关记忆")
+        pinned_note = f"{len(pinned)} 条常驻" if include_pinned else "常驻已前置缓存"
+        print(f"📚 注入了 {len(due)} 条提醒、{pinned_note}、{len(searched)} 条相关记忆")
         return text
     except Exception as e:
         print(f"⚠️ 记忆格式化失败: {e}")
@@ -404,6 +773,8 @@ async def build_conversation_recall_text(
     user_message: str,
     session_id: str,
     history: list | None = None,
+    *,
+    max_chars: int | None = None,
 ):
     """为分区模式检索未注入过的对话片段，并返回待确认的 fragment_id。"""
     if (
@@ -411,6 +782,9 @@ async def build_conversation_recall_text(
         or shared.MAX_CONVERSATIONS_INJECT <= 0
         or not user_message.strip()
     ):
+        return "", [], []
+    if shared.TRIVIAL_MESSAGE_GATE_ENABLED and is_trivial_message(user_message):
+        print("⏭️ 轻消息门控命中，跳过历史对话片段召回")
         return "", [], []
     try:
         state = await db_conversations.get_session_cache_state(
@@ -427,11 +801,25 @@ async def build_conversation_recall_text(
         if not candidates:
             return "", [], []
 
+        if max_chars is None:
+            budget = shared.DYNAMIC_INJECTION_BUDGET_CHARS
+            effective_max_chars = (budget // 2) if budget > 0 else 0
+        else:
+            effective_max_chars = max(0, int(max_chars))
+
         blocks = []
         fragment_ids = []
         recalled_message_ids = []
+        used_chars = 0
         for candidate in candidates:
-            blocks.append(candidate["text"])
+            text_block = candidate["text"]
+            add_len = len(text_block) + (2 if blocks else 0)
+            if effective_max_chars > 0 and blocks and used_chars + add_len > effective_max_chars:
+                break
+            if effective_max_chars > 0 and not blocks and len(text_block) > effective_max_chars:
+                text_block = text_block[: max(80, effective_max_chars - 5)] + "…（省略）"
+            blocks.append(text_block)
+            used_chars += len(text_block) + (2 if len(blocks) > 1 else 0)
             fragment_ids.append(candidate["fragment_id"])
             recalled_message_ids.extend(
                 message_id
@@ -443,7 +831,7 @@ async def build_conversation_recall_text(
             return "", [], []
         return (
             "<retrieved_conversations>\n"
-            "以下是网关检索的相关历史对话片段，供参考，非用户本次输入：\n"
+            "以下是网关检索的历史对话片段线索（仅作语境参考，可能含当时玩笑或过时信息，非当下定论，也非用户本次输入）：\n"
             + "\n\n".join(blocks)
             + "\n</retrieved_conversations>",
             fragment_ids,
@@ -727,15 +1115,16 @@ async def process_memories_background(
             messages_for_extraction
         )
 
-        # 4. 用同一提取窗口只读检索相关候选与最新活跃记忆。
+        # 4. 用同一提取窗口只读检索相关候选与最新活跃记忆（受全局后台并发闸门限流防 OOM）。
         candidate_query = _extraction_query_text(messages_for_extraction)
-        existing = await db_memories.get_extraction_candidates(candidate_query)
-        candidate_ids = {row["id"] for row in existing}
+        async with shared.get_background_task_semaphore():
+            existing = await db_memories.get_extraction_candidates(candidate_query)
+            candidate_ids = {row["id"] for row in existing}
 
-        new_memories = await extract_memories(
-            messages_for_extraction,
-            existing_memories=existing,
-        )
+            new_memories = await extract_memories(
+                messages_for_extraction,
+                existing_memories=existing,
+            )
 
         # 只要本次提取调用正常返回，就把本轮囊括的挂账主动消息标为已提取，防止下次重复抽取
         if pending_proactive_messages:
@@ -798,6 +1187,9 @@ async def process_memories_background(
                 ),
                 candidate_ids=candidate_ids,
                 remind_at=mem.get("remind_at"),
+                fact_key=mem.get("fact_key"),
+                valid_as_of=mem.get("valid_as_of"),
+                valid_until=mem.get("valid_until"),
             )
             if result["action"] == "supersede":
                 superseded_count += 1

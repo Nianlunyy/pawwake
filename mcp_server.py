@@ -18,7 +18,7 @@ server = MCPServer(
     "Pawwake",
     title="Pawwake Memory",
     description="Search and manage Pawwake memories.",
-    version="4.2.0",
+    version="4.2.1",
 )
 
 
@@ -47,6 +47,43 @@ def _serialize_memory(memory) -> dict:
         if isinstance(value, (date, datetime)):
             result[key] = value.isoformat()
     return result
+
+
+_CATALOG_PREVIEW_CHARS = 36
+_GET_MEMORY_MAX_BATCH = 50
+
+
+def _serialize_memory_catalog(memory) -> dict:
+    """目录模式轻量序列化：仅返回 ID、日期、层级、重要度、标题与极短预览，节省上下文。"""
+    event_date = memory.get("event_date")
+    created_at = memory.get("created_at")
+    raw_date = event_date or created_at
+    if isinstance(raw_date, (date, datetime)):
+        date_str = raw_date.isoformat()[:10]
+    elif raw_date:
+        date_str = str(raw_date)[:10]
+    else:
+        date_str = None
+    content = str(memory.get("content") or "").replace("\n", " ").strip()
+    preview = (
+        content[:_CATALOG_PREVIEW_CHARS] + "…"
+        if len(content) > _CATALOG_PREVIEW_CHARS
+        else content
+    )
+    entry = {
+        "id": memory.get("id"),
+        "date": date_str,
+        "layer": memory.get("layer"),
+        "importance": memory.get("importance"),
+        "is_pinned": bool(memory.get("is_pinned", False)),
+        "title": memory.get("title"),
+        "preview": preview,
+    }
+    if "is_active" in memory:
+        entry["is_active"] = bool(memory.get("is_active", True))
+    if "score" in memory and memory.get("score") is not None:
+        entry["score"] = round(float(memory["score"]), 4)
+    return entry
 
 
 @server.tool(
@@ -132,8 +169,19 @@ async def add_memory(
     }
 
 
-@server.tool(description="搜索活跃 Pawwake 记忆，返回本次实际使用的搜索模式。")
-async def search_memories(query: str, limit: int = 10) -> dict:
+@server.tool(
+    description=(
+        "搜索活跃 Pawwake 记忆，返回本次实际使用的搜索模式。"
+        "catalog 默认 false 返回完整正文（日常直查一轮到位）；"
+        "传 catalog=true 时仅返回轻量目录（ID/日期/标题/短预览）以省上下文，"
+        "随后可用 get_memory 按 ID 精确拉取完整正文。"
+    )
+)
+async def search_memories(
+    query: str,
+    limit: int = 10,
+    catalog: bool = False,
+) -> dict:
     _require_memory_enabled()
     query = query.strip()
     if not query:
@@ -143,31 +191,86 @@ async def search_memories(query: str, limit: int = 10) -> dict:
     )
     results = search_output["results"]
     mode = search_output["mode"]
+    serializer = _serialize_memory_catalog if catalog else _serialize_memory
     return {
         "status": "ok",
         "mode": mode,
-        "memories": [_serialize_memory(memory) for memory in results],
+        "catalog": bool(catalog),
+        "memories": [serializer(memory) for memory in results],
     }
 
 
 @server.tool(
     description=(
         "列出最近记忆。默认只列活跃记忆；include_archived=true 时也列出已归档记忆，"
-        "便于找到可恢复的 memory_id。"
+        "便于找到可恢复的 memory_id。catalog 默认 false 返回完整正文；"
+        "传 catalog=true 返回轻量目录，需要全文时再调用 get_memory 按 ID 拉取。"
     )
 )
 async def list_recent_memories(
     limit: int = 20,
     include_archived: bool = False,
+    catalog: bool = False,
 ) -> dict:
     _require_memory_enabled()
     memories = await db_memories.get_recent_memories(
         _limit(limit),
         include_archived=include_archived,
     )
+    serializer = _serialize_memory_catalog if catalog else _serialize_memory
     return {
         "status": "ok",
-        "memories": [_serialize_memory(memory) for memory in memories],
+        "catalog": bool(catalog),
+        "memories": [serializer(memory) for memory in memories],
+    }
+
+
+@server.tool(
+    description=(
+        "按 memory_id（单条）或 memory_ids（批量 ID 列表，最多 50 条）精确读取记忆完整正文（不截断）。"
+        "适合在 catalog=true 目录检索后按需展开全文。"
+    )
+)
+async def get_memory(
+    memory_id: int | None = None,
+    memory_ids: list[int] | None = None,
+) -> dict:
+    _require_memory_enabled()
+    requested: list[int] = []
+    if memory_id is not None:
+        requested.append(_memory_id(memory_id))
+    if memory_ids is not None:
+        if not isinstance(memory_ids, list):
+            raise ValueError("memory_ids 必须是正整数列表")
+        for item in memory_ids:
+            validated = _memory_id(item)
+            if validated not in requested:
+                requested.append(validated)
+    if not requested:
+        raise ValueError("请提供 memory_id 或 memory_ids")
+    if len(requested) > _GET_MEMORY_MAX_BATCH:
+        raise ValueError(f"单次最多读取 {_GET_MEMORY_MAX_BATCH} 条记忆")
+
+    rows = await db_memories.get_memories_by_ids(requested)
+    serialized = [_serialize_memory(row) for row in rows]
+    found_ids = {row["id"] for row in serialized}
+    missing_ids = [mid for mid in requested if mid not in found_ids]
+
+    if memory_id is not None and memory_ids is None:
+        if not serialized:
+            raise ValueError("记忆不存在")
+        return {
+            "status": "ok",
+            "memory": serialized[0],
+            "memories": serialized,
+            "missing_ids": [],
+        }
+
+    return {
+        "status": "ok",
+        "count": len(serialized),
+        "memories": serialized,
+        "missing_ids": missing_ids,
     }
 
 

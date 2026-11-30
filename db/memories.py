@@ -1,7 +1,11 @@
 """Memory persistence, search, backup, and lifecycle operations."""
 
+import calendar
 import json
 import logging
+import math
+import re
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 
 import shared
@@ -14,7 +18,309 @@ logger = logging.getLogger(__name__)
 _EXTRACTION_RELEVANT_LIMIT = 10
 _EXTRACTION_RECENT_LIMIT = 10
 _MEMORY_PHRASE_BONUS = 0.15
+_TIME_WINDOW_BONUS = 0.25
 PINNED_MEMORY_BUDGET_CHARS = 4000
+_UNSET = object()
+
+# ============================================================
+# P1: 零词典中文自然语言时间意图解析 / 有效时间 / RRF / MMR 去重
+# ============================================================
+
+_HISTORICAL_CUE_RE = re.compile(
+    r"(?:以前|当时|之前|曾经|那时候|那会儿|当初|原来|从前|最早|一开始|往年|那年|旧的)"
+)
+_FULL_DATE_RE = re.compile(r"(\d{4})\s*[年/\-\.]\s*(\d{1,2})\s*[月/\-\.]\s*(\d{1,2})\s*[日号]?")
+_MONTH_DAY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?")
+_YEAR_SEASON_RE = re.compile(r"(去年|今年|前年)\s*(春天|夏天|秋天|冬天|春|夏|秋|冬)")
+_MONTH_ONLY_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月份?")
+_RECENT_DAYS_RE = re.compile(r"(?:最近|近)\s*(\d{1,3})\s*天")
+_DAYS_AGO_RE = re.compile(r"(\d{1,3})\s*天前")
+_WEEKS_AGO_RE = re.compile(r"(\d{1,2})\s*(?:个?星期|周|礼拜)前")
+_MONTHS_AGO_RE = re.compile(r"(\d{1,2})\s*个?月前")
+_BIGRAM_STRIP_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+
+
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _month_bounds(year: int, month: int) -> tuple[date, date]:
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, 1), date(year, month, last_day)
+
+
+def parse_iso_date(value) -> date | None:
+    """将 YYYY-MM-DD / ISO 字符串或 date/datetime 安全转为 date；非法值返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw[:10])
+    except ValueError:
+        return None
+
+
+def _local_today(now_utc: datetime | None = None) -> date:
+    now = now_utc or datetime.now(dt_timezone.utc)
+    return (now + timedelta(hours=shared.TIMEZONE_HOURS)).date()
+
+
+def parse_chinese_time_intent(query: str, today: date | None = None) -> dict:
+    """纯零内存正则解析中文自然语言时间窗与历史回溯意图（绝不引入外部词典库）。"""
+    local_today = today or _local_today()
+    cleaned = db_search.CUPLIVO_TIMESTAMP_SUFFIX_PATTERN.sub(
+        "",
+        db_search.TIMESTAMP_PATTERN.sub("", query or ""),
+    ).strip()
+    is_historical = bool(_HISTORICAL_CUE_RE.search(cleaned))
+    start_date: date | None = None
+    end_date: date | None = None
+
+    m = _FULL_DATE_RE.search(cleaned)
+    if m:
+        d = _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if d:
+            start_date = end_date = d
+    elif (m := _MONTH_DAY_RE.search(cleaned)):
+        month, day = int(m.group(1)), int(m.group(2))
+        d = _safe_date(local_today.year, month, day)
+        if d is not None:
+            if d > local_today + timedelta(days=30):
+                prev_d = _safe_date(local_today.year - 1, month, day)
+                if prev_d is not None:
+                    d = prev_d
+            start_date = end_date = d
+    elif (m := _YEAR_SEASON_RE.search(cleaned)):
+        yr_word, season = m.group(1), m.group(2)
+        year_offset = {"今年": 0, "去年": -1, "前年": -2}[yr_word]
+        yr = local_today.year + year_offset
+        if season.startswith("春"):
+            start_date, end_date = date(yr, 3, 1), date(yr, 5, 31)
+        elif season.startswith("夏"):
+            start_date, end_date = date(yr, 6, 1), date(yr, 8, 31)
+        elif season.startswith("秋"):
+            start_date, end_date = date(yr, 9, 1), date(yr, 11, 30)
+        else:
+            # 冬天横跨当年 12 月至次年 2 月底
+            _, feb_end = _month_bounds(yr + 1, 2)
+            start_date, end_date = date(yr, 12, 1), feb_end
+    elif "前天" in cleaned:
+        start_date = end_date = local_today - timedelta(days=2)
+    elif any(k in cleaned for k in ("昨天", "昨日", "昨晚")):
+        start_date = end_date = local_today - timedelta(days=1)
+    elif any(k in cleaned for k in ("今天", "今日", "今晚")):
+        start_date = end_date = local_today
+    elif any(k in cleaned for k in ("上周", "上星期", "上礼拜")):
+        this_monday = local_today - timedelta(days=local_today.weekday())
+        start_date = this_monday - timedelta(days=7)
+        end_date = this_monday - timedelta(days=1)
+    elif any(k in cleaned for k in ("本周", "这周", "这星期", "这礼拜")):
+        start_date = local_today - timedelta(days=local_today.weekday())
+        end_date = local_today
+    elif any(k in cleaned for k in ("上个月", "上月")):
+        if local_today.month == 1:
+            start_date, end_date = _month_bounds(local_today.year - 1, 12)
+        else:
+            start_date, end_date = _month_bounds(local_today.year, local_today.month - 1)
+    elif any(k in cleaned for k in ("这个月", "本月")):
+        start_date, end_date = date(local_today.year, local_today.month, 1), local_today
+    elif (m := _RECENT_DAYS_RE.search(cleaned)):
+        days = max(1, min(365, int(m.group(1))))
+        start_date, end_date = local_today - timedelta(days=days - 1), local_today
+    elif (m := _DAYS_AGO_RE.search(cleaned)):
+        days = max(1, min(365, int(m.group(1))))
+        center = local_today - timedelta(days=days)
+        start_date, end_date = center - timedelta(days=1), center + timedelta(days=1)
+    elif (m := _WEEKS_AGO_RE.search(cleaned)):
+        weeks = max(1, min(52, int(m.group(1))))
+        center = local_today - timedelta(days=weeks * 7)
+        start_date, end_date = center - timedelta(days=3), center + timedelta(days=3)
+    elif (m := _MONTHS_AGO_RE.search(cleaned)):
+        months = max(1, min(24, int(m.group(1))))
+        center = local_today - timedelta(days=months * 30)
+        start_date, end_date = center - timedelta(days=7), center + timedelta(days=7)
+    elif "去年" in cleaned:
+        start_date, end_date = date(local_today.year - 1, 1, 1), date(local_today.year - 1, 12, 31)
+    elif "前年" in cleaned:
+        start_date, end_date = date(local_today.year - 2, 1, 1), date(local_today.year - 2, 12, 31)
+    elif (m := _MONTH_ONLY_RE.search(cleaned)):
+        month = int(m.group(1))
+        if 1 <= month <= 12:
+            yr = local_today.year - 1 if month > local_today.month else local_today.year
+            start_date, end_date = _month_bounds(yr, month)
+
+    if end_date is not None and end_date < local_today:
+        is_historical = True
+
+    label = ""
+    if start_date and end_date:
+        if start_date == end_date:
+            label = start_date.isoformat()
+        elif start_date.year == end_date.year:
+            label = f"{start_date.isoformat()}~{end_date.strftime('%m-%d')}"
+        else:
+            label = f"{start_date.isoformat()}~{end_date.isoformat()}"
+    elif is_historical:
+        label = "历史回溯"
+
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "is_historical": is_historical,
+        "label": label,
+    }
+
+
+def _memory_local_date(event_date, created_at) -> date | None:
+    d = parse_iso_date(event_date)
+    if d is not None:
+        return d
+    if isinstance(created_at, datetime):
+        dt = created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=dt_timezone.utc)
+        return (dt + timedelta(hours=shared.TIMEZONE_HOURS)).date()
+    return parse_iso_date(created_at)
+
+
+def _compute_time_window_bonus(event_date, created_at, time_intent: dict) -> float:
+    start_date = time_intent.get("start_date")
+    end_date = time_intent.get("end_date")
+    if not start_date or not end_date:
+        return 0.0
+    mem_date = _memory_local_date(event_date, created_at)
+    if mem_date and start_date <= mem_date <= end_date:
+        return _TIME_WINDOW_BONUS
+    return 0.0
+
+
+def _compute_validity_factor(
+    valid_as_of,
+    valid_until,
+    local_today: date,
+    time_intent: dict,
+) -> tuple[float, str]:
+    """根据事实有效窗口与当前问句时间意图计算排序乘子。"""
+    v_from = parse_iso_date(valid_as_of)
+    v_until = parse_iso_date(valid_until)
+    if v_from is None and v_until is None:
+        return 1.0, "open"
+
+    start_date = time_intent.get("start_date")
+    end_date = time_intent.get("end_date")
+    if start_date and end_date:
+        # 有效区间 [v_from, v_until) 与查询窗口 [start_date, end_date] 是否重叠
+        starts_before_end = (v_from is None) or (v_from <= end_date)
+        ends_after_start = (v_until is None) or (v_until > start_date)
+        if starts_before_end and ends_after_start:
+            return 1.15, "window_match"
+        return 0.35, "window_mismatch"
+
+    if time_intent.get("is_historical"):
+        return 1.0, "historical_ok"
+
+    if v_until is not None and v_until <= local_today:
+        return 0.25, "expired"
+    if v_from is not None and v_from > local_today:
+        return 0.75, "future"
+    return 1.0, "valid"
+
+
+def _compute_rrf_channel_scores(candidates: dict, k: int) -> dict[int, float]:
+    """跨关键词路与向量路的 RRF（Reciprocal Rank Fusion）归一化相关性分（0~1）。"""
+    kw_ranked = sorted(
+        [(mid, info["kw_score"]) for mid, info in candidates.items() if info.get("kw_score", 0.0) > 0.0],
+        key=lambda x: (-x[1], x[0]),
+    )
+    sem_ranked = sorted(
+        [(mid, info["similarity"]) for mid, info in candidates.items() if info.get("similarity", 0.0) > 0.0],
+        key=lambda x: (-x[1], x[0]),
+    )
+    kw_rank_map = {mid: idx for idx, (mid, _) in enumerate(kw_ranked, start=1)}
+    sem_rank_map = {mid: idx for idx, (mid, _) in enumerate(sem_ranked, start=1)}
+
+    active_channels = (1 if kw_ranked else 0) + (1 if sem_ranked else 0)
+    if active_channels == 0:
+        return {mid: 0.0 for mid in candidates}
+
+    max_rrf = active_channels * (1.0 / (k + 1))
+    scores: dict[int, float] = {}
+    for mid in candidates:
+        rrf = 0.0
+        if mid in kw_rank_map:
+            rrf += 1.0 / (k + kw_rank_map[mid])
+        if mid in sem_rank_map:
+            rrf += 1.0 / (k + sem_rank_map[mid])
+        scores[mid] = min(1.0, rrf / max_rrf) if max_rrf > 0 else 0.0
+    return scores
+
+
+def _text_bigrams(text: str) -> Counter:
+    """零词典字符二元组向量，用于 <0.1ms 轻量 MMR/近重复多样性过滤。"""
+    cleaned = _BIGRAM_STRIP_RE.sub("", (text or "").lower())
+    if not cleaned:
+        return Counter()
+    if len(cleaned) == 1:
+        return Counter({cleaned: 1})
+    return Counter(cleaned[i : i + 2] for i in range(len(cleaned) - 1))
+
+
+def _counter_cosine(a: Counter, b: Counter) -> float:
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    dot = sum(val * b[key] for key, val in a.items() if key in b)
+    if dot <= 0:
+        return 0.0
+    norm_a = math.sqrt(sum(v * v for v in a.values()))
+    norm_b = math.sqrt(sum(v * v for v in b.values()))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def apply_mmr_diversity_dedup(
+    candidates: list[dict],
+    threshold: float | None = None,
+) -> tuple[list[dict], list[int]]:
+    """按排序顺序执行近重复多样性过滤，防止 Top-K 坑位被同一件事的重复碎片占满。"""
+    eff_threshold = (
+        shared.MEMORY_MMR_SIMILARITY_THRESHOLD
+        if threshold is None
+        else float(threshold)
+    )
+    if not candidates or eff_threshold <= 0.0:
+        return list(candidates or []), []
+
+    kept: list[dict] = []
+    kept_vecs: list[Counter] = []
+    filtered_ids: list[int] = []
+    for item in candidates:
+        vec = _text_bigrams(str(item.get("content") or ""))
+        is_dup = False
+        if vec:
+            for prev_vec in kept_vecs:
+                if _counter_cosine(vec, prev_vec) >= eff_threshold:
+                    is_dup = True
+                    break
+        if is_dup:
+            mid = item.get("id")
+            if isinstance(mid, int) and not isinstance(mid, bool):
+                filtered_ids.append(mid)
+        else:
+            kept.append(item)
+            kept_vecs.append(vec)
+    return kept, filtered_ids
 
 
 async def _check_pinned_budget(
@@ -92,8 +398,17 @@ async def save_extracted_memory(
     supersede_id=None,
     candidate_ids=None,
     remind_at=None,
+    fact_key=None,
+    valid_as_of=None,
+    valid_until=None,
 ):
-    """Save one extracted fact and atomically retire an allowed active predecessor."""
+    """Save one extracted fact and atomically retire allowed active predecessors.
+
+    支持有限白名单 fact_key 与有效时间：
+    1. 若显式 supersede 某条老碎片（哪怕旧记忆原 fact_key 为 NULL），自动为旧记忆补齐 valid_until；
+    2. 若新记忆带合法 fact_key，自动将同 fact_key 下更早的普通碎片（layer=1 且非 pinned）标为历史并补齐 valid_until；
+    3. 事件、核心与常驻记忆永不在此静默归档，保障高价值记忆安全。
+    """
     allowed_ids = {
         memory_id for memory_id in (candidate_ids or [])
         if isinstance(memory_id, int) and not isinstance(memory_id, bool)
@@ -103,6 +418,12 @@ async def save_extracted_memory(
         if isinstance(supersede_id, int) and not isinstance(supersede_id, bool)
         else None
     )
+    norm_fact_key = shared.normalize_fact_key(fact_key)
+    parsed_valid_as_of = parse_iso_date(valid_as_of)
+    parsed_valid_until = parse_iso_date(valid_until)
+    if parsed_valid_as_of and parsed_valid_until and parsed_valid_until <= parsed_valid_as_of:
+        parsed_valid_until = None
+    close_date = parsed_valid_as_of or _local_today()
 
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
@@ -111,8 +432,8 @@ async def save_extracted_memory(
                 """
                 INSERT INTO memories
                     (content, importance, source_session, layer, is_active, remind_at,
-                     source_message_ids, source_content_intact)
-                VALUES ($1, $2, $3, 1, TRUE, $4, $5, $5::integer[] IS NOT NULL)
+                     source_message_ids, source_content_intact, fact_key, valid_as_of, valid_until)
+                VALUES ($1, $2, $3, 1, TRUE, $4, $5, $5::integer[] IS NOT NULL, $6, $7, $8)
                 RETURNING id
                 """,
                 content,
@@ -120,9 +441,13 @@ async def save_extracted_memory(
                 source_session,
                 remind_at,
                 source_message_ids,
+                norm_fact_key,
+                parsed_valid_as_of,
+                parsed_valid_until,
             )
             new_id = int(row["id"])
             retired_id = None
+            retired_fact_key_ids = []
             if requested_id in allowed_ids:
                 predecessor = await conn.fetchrow(
                     """
@@ -155,16 +480,44 @@ async def save_extracted_memory(
                     result = await conn.execute(
                         """
                         UPDATE memories
-                        SET is_active = FALSE, superseded_by = $2
+                        SET is_active = FALSE,
+                            superseded_by = $2,
+                            valid_until = COALESCE(valid_until, $3::date),
+                            fact_key = COALESCE(fact_key, $4)
                         WHERE id = $1
                           AND is_active = TRUE
                           AND superseded_by IS NULL
                         """,
                         requested_id,
                         new_id,
+                        close_date,
+                        norm_fact_key,
                     )
                     if result == "UPDATE 1":
                         retired_id = requested_id
+
+            if norm_fact_key is not None:
+                fk_rows = await conn.fetch(
+                    """
+                    UPDATE memories
+                    SET is_active = FALSE,
+                        superseded_by = $2,
+                        valid_until = COALESCE(valid_until, $3::date)
+                    WHERE fact_key = $1
+                      AND id <> $2
+                      AND is_active = TRUE
+                      AND superseded_by IS NULL
+                      AND COALESCE(layer, 1) = 1
+                      AND COALESCE(is_pinned, FALSE) = FALSE
+                    RETURNING id
+                    """,
+                    norm_fact_key,
+                    new_id,
+                    close_date,
+                )
+                retired_fact_key_ids = [int(r["id"]) for r in fk_rows]
+                if retired_id is None and retired_fact_key_ids:
+                    retired_id = retired_fact_key_ids[0]
 
     if shared.MEMORY_VECTOR_ENABLED:
         try:
@@ -179,6 +532,8 @@ async def save_extracted_memory(
         "id": new_id,
         "action": "supersede" if retired_id is not None else "new",
         "superseded_id": retired_id,
+        "retired_fact_key_ids": retired_fact_key_ids,
+        "fact_key": norm_fact_key,
     }
 
 
@@ -203,13 +558,40 @@ async def get_memory_by_id(memory_id: int):
         row = await conn.fetchrow(
             """
             SELECT id, content, importance, title, layer, event_date,
-                   source_session, external_id, is_active, is_pinned, created_at
+                   source_session, external_id, is_active, is_pinned,
+                   fact_key, valid_as_of, valid_until, created_at
             FROM memories
             WHERE id = $1
             """,
             memory_id,
         )
     return dict(row) if row else None
+
+
+async def get_memories_by_ids(memory_ids: list[int]) -> list[dict]:
+    """批量按 ID 读取记忆完整正文（保留入参顺序，忽略重复 ID）。"""
+    ordered_ids = []
+    seen = set()
+    for raw_id in memory_ids or []:
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0 and raw_id not in seen:
+            ordered_ids.append(raw_id)
+            seen.add(raw_id)
+    if not ordered_ids:
+        return []
+    pool = await db_core.get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, content, importance, title, layer, event_date,
+                   source_session, external_id, is_active, is_pinned,
+                   fact_key, valid_as_of, valid_until, created_at
+            FROM memories
+            WHERE id = ANY($1::int[])
+            """,
+            ordered_ids,
+        )
+    by_id = {int(row["id"]): dict(row) for row in rows}
+    return [by_id[mid] for mid in ordered_ids if mid in by_id]
 
 
 async def claim_due_reminders(lease_seconds: float) -> list:
@@ -359,10 +741,23 @@ async def _source_covered_memory_ids(source_message_ids) -> list[int]:
     return [int(row["id"]) for row in rows]
 
 
-def _memory_search_output(results, include_mode: bool, mode: str):
+def _memory_search_output(
+    results,
+    include_mode: bool,
+    mode: str,
+    keywords=(),
+    include_keywords: bool = False,
+    diag=None,
+    include_diag: bool = False,
+):
     if not include_mode:
         return results
-    return {"results": results, "mode": mode}
+    output = {"results": results, "mode": mode}
+    if include_keywords:
+        output["keywords"] = list(keywords)
+    if include_diag:
+        output["diag"] = diag or {}
+    return output
 
 
 def _keywords_with_phrases(query: str):
@@ -395,6 +790,9 @@ async def search_memories(
     exclude_ids=None,
     recalled_message_ids=None,
     include_mode: bool = False,
+    include_keywords: bool = False,
+    soft_seen_ids=None,
+    include_diag: bool = False,
 ):
     """
     搜索相关记忆
@@ -402,13 +800,20 @@ async def search_memories(
     MEMORY_VECTOR_ENABLED=true 时走混合搜索（关键词 + 向量）
     否则走纯关键词搜索
     include_mode=True 时统一返回 results + mode；默认保留裸列表契约
+    soft_seen_ids 传入短期已注入记忆 ID：当 MEMORY_SOFT_SEEN_DECAY > 0 时仅降权排后、不拉黑。
     """
     covered_ids = (
         await _source_covered_memory_ids(recalled_message_ids)
         if shared.MEMORY_SOURCE_DEDUPE_ENABLED
         else []
     )
-    excluded_ids = sorted(set(_normalize_excluded_ids(exclude_ids)) | set(covered_ids))
+    soft_seen_list = _normalize_excluded_ids(soft_seen_ids)
+    if shared.MEMORY_SOFT_SEEN_DECAY <= 0.0:
+        excluded_ids = sorted(set(_normalize_excluded_ids(exclude_ids)) | set(covered_ids) | set(soft_seen_list))
+        effective_soft_seen = set()
+    else:
+        excluded_ids = sorted(set(_normalize_excluded_ids(exclude_ids)) | set(covered_ids))
+        effective_soft_seen = set(soft_seen_list) - set(excluded_ids)
     if covered_ids:
         print(f"🧹 原文已完整覆盖，跳过 {len(covered_ids)} 条碎片记忆")
     if shared.MEMORY_VECTOR_ENABLED:
@@ -417,17 +822,32 @@ async def search_memories(
             limit,
             exclude_ids=excluded_ids,
             include_mode=include_mode,
+            include_keywords=include_keywords,
+            soft_seen_ids=sorted(effective_soft_seen),
+            include_diag=include_diag,
         )
 
     # ---- 纯关键词搜索 ----
-    keywords, _ = _keywords_with_phrases(query)
+    keywords, phrases = _keywords_with_phrases(query)
+    time_intent = parse_chinese_time_intent(query)
+    diag = {
+        "fusion": "keyword",
+        "time_window": time_intent["label"],
+        "is_historical": time_intent["is_historical"],
+        "raw_candidates": 0,
+        "soft_seen_downweighted": [],
+        "expired_downweighted": [],
+        "mmr_filtered": [],
+        "floor_filtered": 0,
+    }
 
     if not keywords:
-        return _memory_search_output([], include_mode, "keyword")
+        return _memory_search_output(
+            [], include_mode, "keyword", keywords, include_keywords, diag, include_diag
+        )
 
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
-        # 每个关键词命中得1分
         case_parts = []
         params = []
         for i, kw in enumerate(keywords):
@@ -437,20 +857,23 @@ async def search_memories(
         hit_count_expr = " + ".join(case_parts)
         max_hits = len(keywords)
 
-        # 至少命中一个关键词（只搜索活跃记忆）
         where_parts = [f"content ILIKE '%' || ${i+1} || '%'" for i in range(len(keywords))]
-        where_clause = f"is_active = TRUE AND ({' OR '.join(where_parts)})"
+        active_filter = (
+            "(is_active = TRUE OR (superseded_by IS NOT NULL AND (fact_key IS NOT NULL OR valid_until IS NOT NULL)))"
+            if time_intent["is_historical"]
+            else "is_active = TRUE"
+        )
+        where_clause = f"{active_filter} AND ({' OR '.join(where_parts)})"
 
         if excluded_ids:
             exclude_idx = len(params) + 1
             params.append(excluded_ids)
             where_clause += f" AND NOT (id = ANY(${exclude_idx}::int[]))"
 
+        fetch_limit = max(limit * 3, limit + 10)
         limit_idx = len(params) + 1
-        params.append(limit)
+        params.append(fetch_limit)
 
-        # 时效天数：事件记忆按本地日历日差（AT TIME ZONE 'UTC' 拿到无时区的 UTC 挂钟，
-        # 加偏移后取日期，不依赖数据库会话时区）；普通碎片按 created_at 精确时长
         recency_days_expr = (
             "CASE WHEN event_date IS NOT NULL "
             f"THEN GREATEST(0, ((NOW() AT TIME ZONE 'UTC' + INTERVAL '{shared.TIMEZONE_HOURS} hours')::date - event_date))::float "
@@ -459,6 +882,7 @@ async def search_memories(
         sql = f"""
             SELECT
                 id, content, importance, created_at, event_date, is_pinned,
+                fact_key, valid_as_of, valid_until, is_active,
                 ({hit_count_expr}) AS hit_count,
                 ({recency_days_expr}) AS effective_days,
                 (
@@ -472,15 +896,51 @@ async def search_memories(
             LIMIT ${limit_idx}
         """
 
-        results = await conn.fetch(sql, *params)
+        raw_rows = await conn.fetch(sql, *params)
+        diag["raw_candidates"] = len(raw_rows)
 
-        # 过滤低分记忆
+        local_today = _local_today()
+        scored_rows = []
+        for r in raw_rows:
+            item = dict(r)
+            raw_score = float(item["score"]) + _phrase_bonus(phrases, item["content"]) + _compute_time_window_bonus(
+                item.get("event_date"), item.get("created_at"), time_intent
+            )
+            validity_factor, validity_status = _compute_validity_factor(
+                item.get("valid_as_of"), item.get("valid_until"), local_today, time_intent
+            )
+            if validity_status in ("expired", "window_mismatch"):
+                diag["expired_downweighted"].append(item["id"])
+            item["raw_score"] = raw_score
+            item["validity_status"] = validity_status
+            item["score"] = raw_score * validity_factor
+            scored_rows.append(item)
+
+        # 地板分按软降权前的相关性分判定
         if shared.MIN_SCORE_THRESHOLD > 0:
-            before_count = len(results)
-            results = [r for r in results if r['score'] >= shared.MIN_SCORE_THRESHOLD]
-            filtered = before_count - len(results)
+            before_count = len(scored_rows)
+            scored_rows = [r for r in scored_rows if r["score"] >= shared.MIN_SCORE_THRESHOLD]
+            filtered = before_count - len(scored_rows)
         else:
             filtered = 0
+        diag["floor_filtered"] = filtered
+
+        # 软降权：近期已注入的记忆沉到队尾，唯一命中照常放行
+        for item in scored_rows:
+            if item["id"] in effective_soft_seen:
+                item["soft_seen"] = True
+                item["rank_score"] = item["score"] * shared.MEMORY_SOFT_SEEN_DECAY
+                diag["soft_seen_downweighted"].append(item["id"])
+            else:
+                item["soft_seen"] = False
+                item["rank_score"] = item["score"]
+
+        scored_rows.sort(key=lambda x: (-x["rank_score"], -x["importance"]))
+
+        # MMR/近重复多样性去重
+        deduped_rows, mmr_filtered = apply_mmr_diversity_dedup(scored_rows)
+        diag["mmr_filtered"] = mmr_filtered
+        results = deduped_rows[:limit]
 
         if results:
             print(f"🔍 搜索 '{query}' → 关键词 {keywords[:8]}{'...' if len(keywords)>8 else ''} → 命中 {len(results)} 条" + (f"（过滤 {filtered} 条低分）" if filtered else ""))
@@ -495,7 +955,9 @@ async def search_memories(
         else:
             print(f"🔍 搜索 '{query}' → 关键词 {keywords[:8]} → 无结果" + (f"（{filtered} 条被分数阈值过滤）" if filtered else ""))
 
-        return _memory_search_output(results, include_mode, "keyword")
+        return _memory_search_output(
+            results, include_mode, "keyword", keywords, include_keywords, diag, include_diag
+        )
 
 
 def _effective_days_ago(event_date, created_at, now_utc):
@@ -526,24 +988,45 @@ async def search_memories_hybrid(
     limit: int = 10,
     exclude_ids=None,
     include_mode: bool = False,
+    include_keywords: bool = False,
+    soft_seen_ids=None,
+    include_diag: bool = False,
 ):
     """
-    记忆混合搜索：关键词 + 向量，归一化后四维加权
-
-    权重：MEMORY_HW_KEYWORD + MEMORY_HW_SEMANTIC + MEMORY_HW_IMPORTANCE + MEMORY_HW_RECENCY
-    include_mode=True 时统一返回 results + mode；默认保留裸列表契约
+    记忆混合搜索：关键词 + 向量（支持 RRF 融合）、时间窗加权、有效时间调权、软降权与 MMR 去重
     """
     excluded_ids = _normalize_excluded_ids(exclude_ids)
+    effective_soft_seen = set(_normalize_excluded_ids(soft_seen_ids)) - set(excluded_ids)
     keywords, phrases = _keywords_with_phrases(query)
+    time_intent = parse_chinese_time_intent(query)
     query_embedding = await db_search.get_query_embedding(query) if shared.EMBEDDING_API_KEY else []
     search_mode = "hybrid" if query_embedding else "keyword"
+    fusion_mode = "rrf" if (shared.MEMORY_RRF_ENABLED and query_embedding) else ("weighted" if query_embedding else "keyword")
+    diag = {
+        "fusion": fusion_mode,
+        "time_window": time_intent["label"],
+        "is_historical": time_intent["is_historical"],
+        "raw_candidates": 0,
+        "soft_seen_downweighted": [],
+        "expired_downweighted": [],
+        "mmr_filtered": [],
+        "floor_filtered": 0,
+    }
 
     if not keywords and not query_embedding:
-        return _memory_search_output([], include_mode, search_mode)
+        return _memory_search_output(
+            [], include_mode, search_mode, keywords, include_keywords, diag, include_diag
+        )
+
+    active_filter = (
+        "(is_active = TRUE OR (superseded_by IS NOT NULL AND (fact_key IS NOT NULL OR valid_until IS NOT NULL)))"
+        if time_intent["is_historical"]
+        else "is_active = TRUE"
+    )
 
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
-        candidates = {}  # id -> {content, importance, created_at, kw_score, similarity}
+        candidates = {}  # id -> {content, importance, created_at, kw_score, similarity, ...}
 
         # ---- 关键词路 ----
         if keywords:
@@ -555,7 +1038,7 @@ async def search_memories_hybrid(
 
             hit_count_expr = " + ".join(case_parts)
             where_parts = [f"content ILIKE '%' || ${i+1} || '%'" for i in range(len(keywords))]
-            where_clause = f"is_active = TRUE AND ({' OR '.join(where_parts)})"
+            where_clause = f"{active_filter} AND ({' OR '.join(where_parts)})"
 
             # IDF：ln((活跃总数+1)/(df+1))+1，df 与命中同一 ILIKE 口径；
             # df=0 的词谁都命中不了，权重记 0、不进分母，全为 0 时无候选
@@ -585,11 +1068,12 @@ async def search_memories_hybrid(
                 WITH kw_df AS (
                     SELECT COUNT(*) AS total, {df_cols}
                     FROM memories
-                    WHERE is_active = TRUE
+                    WHERE {active_filter}
                 ), kw_idf AS (
                     SELECT {idf_cols} FROM kw_df
                 )
                 SELECT id, content, importance, created_at, event_date, is_pinned,
+                       fact_key, valid_as_of, valid_until, is_active,
                        ({hit_count_expr}) AS hit_count,
                        ({weighted_expr}) / NULLIF({weight_total_expr}, 0) AS kw_score
                 FROM memories CROSS JOIN kw_idf
@@ -606,6 +1090,10 @@ async def search_memories_hybrid(
                     'created_at': r['created_at'],
                     'event_date': r['event_date'],
                     'is_pinned': r['is_pinned'],
+                    'fact_key': r.get('fact_key'),
+                    'valid_as_of': r.get('valid_as_of'),
+                    'valid_until': r.get('valid_until'),
+                    'is_active': r.get('is_active', True),
                     'hit_count': r['hit_count'],
                     'kw_score': float(r['kw_score']),
                     'similarity': 0.0,
@@ -616,31 +1104,32 @@ async def search_memories_hybrid(
             keyword_candidate_ids = list(candidates)
             if db_core.HAS_PGVECTOR:
                 vec_str = '[' + ','.join(str(f) for f in query_embedding) + ']'
-                sem_rows = await conn.fetch("""
+                sem_rows = await conn.fetch(f"""
                     SELECT id, content, importance, created_at, event_date, is_pinned,
+                           fact_key, valid_as_of, valid_until, is_active,
                            1 - (embedding <=> $1::vector) as similarity
                     FROM memories
-                    WHERE embedding IS NOT NULL AND is_active = TRUE
+                    WHERE embedding IS NOT NULL AND {active_filter}
                       AND NOT (id = ANY($2::int[]))
                     ORDER BY embedding <=> $1::vector
                     LIMIT $3
                 """, vec_str, excluded_ids, limit * 3)
 
                 if keyword_candidate_ids:
-                    keyword_sim_rows = await conn.fetch("""
+                    keyword_sim_rows = await conn.fetch(f"""
                         SELECT id, 1 - (embedding <=> $1::vector) as similarity
                         FROM memories
-                        WHERE embedding IS NOT NULL AND is_active = TRUE
+                        WHERE embedding IS NOT NULL AND {active_filter}
                           AND id = ANY($2::int[])
                     """, vec_str, keyword_candidate_ids)
                     for r in keyword_sim_rows:
                         candidates[r['id']]['similarity'] = float(r['similarity'])
             else:
-                # Python端计算cosine
-                all_mem = await conn.fetch("""
-                    SELECT id, content, importance, created_at, event_date, is_pinned, embedding_json
+                all_mem = await conn.fetch(f"""
+                    SELECT id, content, importance, created_at, event_date, is_pinned,
+                           fact_key, valid_as_of, valid_until, is_active, embedding_json
                     FROM memories
-                    WHERE embedding_json IS NOT NULL AND is_active = TRUE
+                    WHERE embedding_json IS NOT NULL AND {active_filter}
                       AND NOT (id = ANY($1::int[]))
                 """, excluded_ids)
 
@@ -670,12 +1159,15 @@ async def search_memories_hybrid(
                         'created_at': r['created_at'],
                         'event_date': r['event_date'],
                         'is_pinned': r['is_pinned'],
+                        'fact_key': r.get('fact_key'),
+                        'valid_as_of': r.get('valid_as_of'),
+                        'valid_until': r.get('valid_until'),
+                        'is_active': r.get('is_active', True),
                         'hit_count': 0,
                         'kw_score': 0.0,
                         'similarity': sim,
                     }
 
-            # debug：向量路统计
             sem_total = len(sem_rows)
             sem_passed = sum(1 for r in sem_rows if float(r['similarity']) >= shared.MEMORY_SEMANTIC_THRESHOLD)
             sem_max = max((float(r['similarity']) for r in sem_rows), default=0)
@@ -684,32 +1176,55 @@ async def search_memories_hybrid(
             elif sem_total > 0:
                 print(f"   🔢 向量路: {sem_passed}/{sem_total}条通过阈值（最高sim={sem_max:.3f}）")
 
+        diag["raw_candidates"] = len(candidates)
         if not candidates:
             print(f"🔍 混合搜索 '{query}' → 两路均无结果")
-            return _memory_search_output([], include_mode, search_mode)
+            return _memory_search_output(
+                [], include_mode, search_mode, keywords, include_keywords, diag, include_diag
+            )
 
-        # ---- 归一化 + 加权 ----
-        # 关键词轴直接用 IDF 覆盖率（0~1），不做批内拉伸，泛词池不会被顶满
+        # ---- 融合 + 有效时间 + 时间窗加权 ----
         kw_norm = {mid: v['kw_score'] for mid, v in candidates.items()}
         sem_norm = _anchored_semantic_normalize(
             {mid: v['similarity'] for mid, v in candidates.items()},
             shared.MEMORY_SEMANTIC_THRESHOLD,
         )
+        rrf_scores = (
+            _compute_rrf_channel_scores(candidates, shared.MEMORY_RRF_K)
+            if fusion_mode == "rrf"
+            else {}
+        )
 
         now = datetime.now(dt_timezone.utc)
+        local_today = _local_today(now)
         final = []
+        channel_weight_sum = shared.MEMORY_HW_KEYWORD + shared.MEMORY_HW_SEMANTIC
         for mid, info in candidates.items():
-            kw = kw_norm.get(mid, 0.0)
-            sem = sem_norm.get(mid, 0.0)
             imp = info['importance'] / 10.0
             days = _effective_days_ago(info.get('event_date'), info['created_at'], now)
             rec = 1.0 / (1.0 + days)
 
-            score = (shared.MEMORY_HW_KEYWORD * kw +
-                     shared.MEMORY_HW_SEMANTIC * sem +
-                     shared.MEMORY_HW_IMPORTANCE * imp +
-                     shared.MEMORY_HW_RECENCY * rec +
-                     _phrase_bonus(phrases, info['content']))
+            if fusion_mode == "rrf":
+                rel_score = channel_weight_sum * rrf_scores.get(mid, 0.0)
+            else:
+                rel_score = (
+                    shared.MEMORY_HW_KEYWORD * kw_norm.get(mid, 0.0)
+                    + shared.MEMORY_HW_SEMANTIC * sem_norm.get(mid, 0.0)
+                )
+
+            base_score = (
+                rel_score
+                + shared.MEMORY_HW_IMPORTANCE * imp
+                + shared.MEMORY_HW_RECENCY * rec
+                + _phrase_bonus(phrases, info['content'])
+                + _compute_time_window_bonus(info.get('event_date'), info['created_at'], time_intent)
+            )
+            validity_factor, validity_status = _compute_validity_factor(
+                info.get('valid_as_of'), info.get('valid_until'), local_today, time_intent
+            )
+            if validity_status in ("expired", "window_mismatch"):
+                diag["expired_downweighted"].append(mid)
+            score = base_score * validity_factor
 
             final.append({
                 'id': mid,
@@ -718,25 +1233,44 @@ async def search_memories_hybrid(
                 'created_at': info['created_at'],
                 'event_date': info.get('event_date'),
                 'is_pinned': info.get('is_pinned', False),
+                'fact_key': info.get('fact_key'),
+                'valid_as_of': info.get('valid_as_of'),
+                'valid_until': info.get('valid_until'),
+                'is_active': info.get('is_active', True),
+                'validity_status': validity_status,
                 'hit_count': info['hit_count'],
                 'similarity': info['similarity'],
                 'score': score,
             })
 
-        final.sort(key=lambda x: (-x['score'], -x['importance']))
-
-        # 过滤低分
+        # 地板分按软降权前的相关性分判定
         if shared.MIN_SCORE_THRESHOLD > 0:
             before_count = len(final)
             final = [r for r in final if r['score'] >= shared.MIN_SCORE_THRESHOLD]
             filtered = before_count - len(final)
         else:
             filtered = 0
+        diag["floor_filtered"] = filtered
 
-        results = final[:limit]
+        # 软降权：近期已注入的记忆沉到队尾，唯一命中仍放行
+        for item in final:
+            if item['id'] in effective_soft_seen:
+                item['soft_seen'] = True
+                item['rank_score'] = item['score'] * shared.MEMORY_SOFT_SEEN_DECAY
+                diag["soft_seen_downweighted"].append(item['id'])
+            else:
+                item['soft_seen'] = False
+                item['rank_score'] = item['score']
+
+        final.sort(key=lambda x: (-x['rank_score'], -x['importance']))
+
+        # MMR / 近重复多样性去重
+        deduped, mmr_filtered = apply_mmr_diversity_dedup(final)
+        diag["mmr_filtered"] = mmr_filtered
+        results = deduped[:limit]
 
         if results:
-            mode_tag = "混合" if query_embedding else "关键词"
+            mode_tag = f"混合/{fusion_mode.upper()}" if query_embedding else "关键词"
             kw_tag = f"关键词 {keywords[:6]}" if keywords else "无关键词"
             print(f"🔍 {mode_tag}搜索 '{query}' → {kw_tag} → 命中 {len(results)} 条" + (f"（过滤 {filtered} 条低分）" if filtered else ""))
             for r in results[:3]:
@@ -751,7 +1285,9 @@ async def search_memories_hybrid(
             print(f"🔍 混合搜索 '{query}' → 无结果" + (f"（{filtered} 条被过滤）" if filtered else ""))
 
         output = [dict(r) for r in results]
-        return _memory_search_output(output, include_mode, search_mode)
+        return _memory_search_output(
+            output, include_mode, search_mode, keywords, include_keywords, diag, include_diag
+        )
 
 
 async def get_extraction_candidates(
@@ -1765,8 +2301,11 @@ async def check_duplicate_memory(new_content: str, threshold: float = 0.7) -> di
 async def update_memory_with_layer(memory_id: int, content: str = None,
                                     importance: int = None, title: str = None,
                                     layer: int = None, is_active: bool = None,
-                                    is_pinned: bool = None):
-    """更新记忆（支持三层架构新字段）"""
+                                    is_pinned: bool = None,
+                                    fact_key=_UNSET,
+                                    valid_as_of=_UNSET,
+                                    valid_until=_UNSET):
+    """更新记忆（支持三层架构、fact_key 与有效时间字段）"""
     updates = []
     params = []
     param_idx = 2  # $1 给 memory_id
@@ -1804,6 +2343,39 @@ async def update_memory_with_layer(memory_id: int, content: str = None,
     if is_pinned is not None:
         updates.append(f"is_pinned = ${param_idx}")
         params.append(is_pinned)
+        param_idx += 1
+
+    if fact_key is not _UNSET:
+        if fact_key is None or (isinstance(fact_key, str) and not fact_key.strip()):
+            norm_fk = None
+        else:
+            norm_fk = shared.normalize_fact_key(fact_key)
+            if norm_fk is None:
+                raise ValueError(f"fact_key 必须属于允许的有限白名单: {', '.join(sorted(shared.ALLOWED_FACT_KEYS))}")
+        updates.append(f"fact_key = ${param_idx}")
+        params.append(norm_fk)
+        param_idx += 1
+
+    if valid_as_of is not _UNSET:
+        if valid_as_of is None or (isinstance(valid_as_of, str) and not valid_as_of.strip()):
+            parsed_from = None
+        else:
+            parsed_from = parse_iso_date(valid_as_of)
+            if parsed_from is None:
+                raise ValueError("valid_as_of 必须是有效的 YYYY-MM-DD 日期")
+        updates.append(f"valid_as_of = ${param_idx}")
+        params.append(parsed_from)
+        param_idx += 1
+
+    if valid_until is not _UNSET:
+        if valid_until is None or (isinstance(valid_until, str) and not valid_until.strip()):
+            parsed_until = None
+        else:
+            parsed_until = parse_iso_date(valid_until)
+            if parsed_until is None:
+                raise ValueError("valid_until 必须是有效的 YYYY-MM-DD 日期")
+        updates.append(f"valid_until = ${param_idx}")
+        params.append(parsed_until)
         param_idx += 1
 
     if not updates:
