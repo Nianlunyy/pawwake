@@ -65,8 +65,8 @@ def test_midnight_attribution_and_prefix():
 
     assert captured_prompt is not None
     # 确认前缀为 [YYYY-MM-DD HH:mm]，且不含日期分隔行（如 —— 10月9日 ——）
-    assert "[2026-10-09 23:30] 用户: 夜间测试1" in captured_prompt
-    assert "[2026-10-10 00:10] 用户: 跨夜测试2" in captured_prompt
+    assert "[2026-10-09 23:30] 阿狸: 夜间测试1" in captured_prompt
+    assert "[2026-10-10 00:10] 阿狸: 跨夜测试2" in captured_prompt
     assert "——" not in captured_prompt
     assert res.startswith("【记录时段：2026-10-09 23:30 至 2026-10-10 00:15（UTC+8）】\n")
     return "凌晨消息准确归属次日 2026-10-10，前缀格式与段头正确"
@@ -274,7 +274,7 @@ def test_filtering_and_warning_tolerance():
             res = asyncio.run(partition_engine.generate_summary(msgs, "sess1"))
 
     assert "大量的搜索结果数据" not in captured_prompt
-    assert "AI: \n" not in captured_prompt
+    assert "我: \n" not in captured_prompt
     assert "请搜索资料" in captured_prompt
     assert "无时间戳消息" in captured_prompt
     assert res.startswith("【记录时段：2026-10-10 12:00 至 2026-10-10 12:00（UTC+8）】\n")

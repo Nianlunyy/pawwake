@@ -1743,7 +1743,7 @@ async def _run_heartbeat_tick_locked(
                         # 仅输出思考块未输出正文时，保留原 thinking_config 与前缀缓存，仅在末尾补充明示输出正文的提示
                         drop_notice = (
                             "\n\n[系统提示：你刚才仅输出了内部思考而未输出正文。"
-                            "请直接输出给用户的中文回复或 <event_capsule>，不要只输出思考内容。]"
+                            "请直接输出给阿狸的中文回复或 <event_capsule>，不要只输出思考内容。]"
                         )
                         last_msg = dict(loop_messages[-1])
                         if isinstance(last_msg.get("content"), str) and drop_notice not in last_msg["content"]:

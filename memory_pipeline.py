@@ -373,7 +373,7 @@ def format_pinned_memories_block(pinned: list) -> str:
     if not pinned:
         return ""
     return (
-        "<pinned_memories>\n以下是用户设为常驻的记忆，供持续保持一致：\n"
+        "<pinned_memories>\n以下是我与阿狸设为常驻的共同记忆，供持续保持一致：\n"
         + _memory_lines(pinned)
         + "\n</pinned_memories>"
     )
@@ -641,7 +641,7 @@ async def build_memory_text(
         if searched:
             blocks.append(
                 "<retrieved_memories>\n"
-                "以下是网关从过往记忆库中自动检索的已确认事实参考（权威事实优先，非用户本次输入）：\n"
+                "以下是我与阿狸过往的已确认事实回忆（权威事实优先，非阿狸本次发言）：\n"
                 + _memory_lines(searched)
                 + "\n</retrieved_memories>"
             )
@@ -692,7 +692,8 @@ def _out_of_context_prefix_cutoff(history: list, a_start_round: int):
 
 
 def _conversation_candidates(results: list, limit: int) -> list[dict]:
-    role_labels = {"user": "用户", "assistant": "AI", "tool": "工具"}
+    # 仅保留自然对话角色（阿狸/我），严格过滤 tool 原始 JSON 返回值噪音
+    role_labels = {"user": "阿狸", "assistant": "我"}
     per_session = [
         list(zip(
             result.get("fragments", []),
@@ -711,21 +712,30 @@ def _conversation_candidates(results: list, limit: int) -> list[dict]:
                 continue
             fragment, fragment_id, message_ids = items[match_index]
             lines = []
+            kept_message_ids = []
             first_date = "?"
-            for message in fragment:
+            for idx, message in enumerate(fragment):
+                raw_role = message.get("role")
+                if raw_role not in role_labels:
+                    continue
+                content_str = str(message.get("content") or "")
+                if not content_str.strip():
+                    continue
                 date_prefix = ""
                 if message.get("created_at"):
                     message_date = _format_recall_timestamp(message["created_at"])
                     if first_date == "?":
                         first_date = message_date
                     date_prefix = f"[{message_date}] "
-                role = role_labels.get(message.get("role"), message.get("role", "消息"))
-                lines.append(f"{date_prefix}{role}: {message.get('content', '')}")
+                role = role_labels[raw_role]
+                lines.append(f"{date_prefix}{role}: {content_str}")
+                if idx < len(message_ids):
+                    kept_message_ids.append(message_ids[idx])
             if lines and fragment_id:
                 candidates.append({
                     "session_id": result.get("session_id", ""),
                     "fragment_id": fragment_id,
-                    "message_ids": message_ids,
+                    "message_ids": kept_message_ids if kept_message_ids else message_ids,
                     "date": first_date,
                     "text": "\n".join(lines),
                 })
@@ -831,7 +841,7 @@ async def build_conversation_recall_text(
             return "", [], []
         return (
             "<retrieved_conversations>\n"
-            "以下是网关检索的历史对话片段线索（仅作语境参考，可能含当时玩笑或过时信息，非当下定论，也非用户本次输入）：\n"
+            "以下是我与阿狸过往的对话回忆片段（仅作语境参考，可能含当时玩笑或过时信息，非当下定论，也非阿狸本次发言）：\n"
             + "\n\n".join(blocks)
             + "\n</retrieved_conversations>",
             fragment_ids,

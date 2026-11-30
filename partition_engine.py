@@ -49,17 +49,18 @@ def assemble_partition_system_prompt(
 ) -> str:
     """统一拼装分区缓存稳定前缀（主对话与心跳共用，保证字节一致以守住 BP1 前缀缓存）。
 
-    顺序：人设 +（记忆用法指引）+ 客户端静态 system + 常驻记忆（<pinned_memories>）。
+    顺序：人设（含 <Soul_Core_Directives>）+（# 记忆应用）+ 常驻记忆（<pinned_memories>）+ 客户端静态 system（如【互动界面能力】）。
+    将常驻记忆置于核心人设与长篇客户端规范之间，避免被长篇工具/界面说明稀释，仍完整落于 BP1 稳定缓存区内。
     """
     prompt = resolved_system_prompt or ""
     if shared.memory_injection_enabled():
         prompt = prompt + MEMORY_USAGE_GUIDE
-    client_sys = (client_system_text or "").strip()
-    if client_sys:
-        prompt = (prompt + "\n\n" + client_sys).strip()
     pinned_block = (pinned_prefix_text or "").strip()
     if pinned_block:
         prompt = (prompt + "\n\n" + pinned_block).strip()
+    client_sys = (client_system_text or "").strip()
+    if client_sys:
+        prompt = (prompt + "\n\n" + client_sys).strip()
     return prompt
 
 
@@ -442,9 +443,8 @@ def build_time_injection(secret_hand_hint: str = "") -> str:
     weekday = weekday_names[now_local.weekday()]
     time_str = now_local.strftime("%Y年%m月%d日 %H:%M")
     base = (
-        f"<gateway_context>现实客观时间：{time_str} {weekday}。"
-        f"此信息为物理环境背景，非阿狸发言；"
-        f"回答涉及日期、年份、时间时以此为准。</gateway_context>"
+        f"<gateway_context>当下时刻：{time_str} {weekday}"
+        f"（我身畔自然流逝的现实时间，阿狸正在我面前与我交谈；涉及日期与钟点时以此为准，非阿狸发言）。</gateway_context>"
     )
     hint = (secret_hand_hint or "").strip()
     if hint:
@@ -503,11 +503,11 @@ async def generate_summary(messages: list, session_id: str = "") -> str:
                 continue
 
         if role == "user":
-            role_label = "用户"
+            role_label = "阿狸"
         elif msg.get("message_type") == "proactive_chat":
-            role_label = "AI(主动微信)"
+            role_label = "我(主动微信)"
         else:
-            role_label = "AI"
+            role_label = "我"
         created_at = msg.get("created_at")
         dt_local = _parse_message_local_time(created_at)
 
@@ -667,7 +667,7 @@ async def fold_summary_parts(summary_parts: list, protected_tail: int = 0):
     body_target_chars = max(100, target_chars - len(range_header) - (1 if range_header else 0))
     old_text = "\n\n".join(f"【第{i + 1}段】\n{p}" for i, p in enumerate(old_parts))
     prompt = f"""下面是同一段对话历史的多段摘要，按时间从早到晚排列。请把它们合并压缩成一段更精简的基础摘要。
-仍以AI的第一人称视角叙述（"我"指AI，用户用摘要中的称呼）。
+仍以我的第一人称视角叙述（自称"我"，称呼对方沿用摘要中的"阿狸"或"狸宝"）。
 优先保留：情感节点、关系里程碑、稳定的相处习惯、仍未兑现的约定、双方的决定、仍在进行的话题；重复出现的内容只留一次。
 保留双方的关键原话，用引号标注是谁说的。
 记录时段和旧摘要里的绝对日期是事实锚点。不得使用会随读取时间变化的相对时间词；能换算时改成绝对日期，缺少锚点时保留事件并标注“具体日期未知”，不得猜测、删除或按本次折叠日期解释。时间规则优先于逐字引用。

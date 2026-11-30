@@ -190,7 +190,7 @@ class TestPinnedPrefixAndDynamicBudget(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("<pinned_memories>", tail_text)
             self.assertNotIn("核心锚点：阿狸海鲜过敏", tail_text)
             self.assertIn("<retrieved_memories>", tail_text)
-            self.assertIn("已确认事实参考", tail_text)
+            self.assertIn("以下是我与阿狸过往的已确认事实回忆（权威事实优先，非阿狸本次发言）：", tail_text)
             self.assertIn("上周去了玄武湖散步", tail_text)
             # 确认 pinned_ids 被透传到 exclude_ids
             _, _, passed_exclude_ids, _ = mock_search.call_args[0]
@@ -237,7 +237,7 @@ class TestPinnedPrefixAndDynamicBudget(unittest.IsolatedAsyncioTestCase):
                 "上次聊过的旅行细节", "cur", [], max_chars=500
             )
             self.assertIn("<retrieved_conversations>", text)
-            self.assertIn("历史对话片段线索", text)
+            self.assertIn("以下是我与阿狸过往的对话回忆片段（仅作语境参考，可能含当时玩笑或过时信息，非当下定论，也非阿狸本次发言）：", text)
             self.assertEqual(fids, ["f1", "f2"])
             self.assertEqual(mids, [101, 102, 201, 202])
             self.assertNotIn("C" * 20, text)
@@ -407,6 +407,75 @@ class TestConcurrencyGuardrails(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*(worker() for _ in range(6)))
 
         self.assertEqual(peak, 2)
+
+
+class TestFirstPersonPromptRefinements(unittest.TestCase):
+    def test_pinned_memories_placed_before_client_ui_and_uses_first_person_header(self):
+        pinned_block = memory_pipeline.format_pinned_memories_block([
+            {"id": 1, "content": "海鲜过敏不能吃虾蟹", "created_at": "2026-11-01 00:00:00"},
+        ])
+        self.assertIn("以下是我与阿狸设为常驻的共同记忆，供持续保持一致：", pinned_block)
+
+        with patch.object(shared, "MEMORY_ENABLED", True), \
+             patch.object(shared, "DATABASE_ENABLED", True):
+            assembled = partition_engine.assemble_partition_system_prompt(
+                "<Soul_Core_Directives>核心人设</Soul_Core_Directives>",
+                client_system_text="【互动界面能力】长篇客户端组件规范...",
+                pinned_prefix_text=pinned_block,
+            )
+
+        soul_pos = assembled.index("<Soul_Core_Directives>")
+        guide_pos = assembled.index("# 记忆应用")
+        pinned_pos = assembled.index("<pinned_memories>")
+        ui_pos = assembled.index("【互动界面能力】")
+        self.assertLess(soul_pos, guide_pos)
+        self.assertLess(guide_pos, pinned_pos)
+        self.assertLess(pinned_pos, ui_pos)
+
+    def test_conversation_candidates_maps_first_person_roles_and_strips_tool_json_noise(self):
+        results = [
+            {
+                "session_id": "s_old",
+                "fragments": [
+                    [
+                        {"role": "user", "content": "帮我查下上次的记忆", "created_at": "2026-11-28T10:00:00+00:00"},
+                        {"role": "assistant", "content": "   ", "created_at": "2026-11-28T10:00:05+00:00"},
+                        {"role": "tool", "content": '{"status":"ok","memories":[{"id":1,"content":"raw json"}]}', "created_at": "2026-11-28T10:00:06+00:00"},
+                        {"role": "assistant", "content": "查到了，那天我们去看了银杏。", "created_at": "2026-11-28T10:00:10+00:00"},
+                    ],
+                    [
+                        {"role": "tool", "content": '{"only_tool":true}', "created_at": "2026-11-28T10:01:00+00:00"},
+                    ],
+                ],
+                "fragment_ids": ["f_mix", "f_tool_only"],
+                "fragment_message_ids": [[11, 12, 13, 14], [21]],
+            }
+        ]
+        candidates = memory_pipeline._conversation_candidates(results, limit=5)
+        self.assertEqual(len(candidates), 1)
+        cand = candidates[0]
+        self.assertEqual(cand["fragment_id"], "f_mix")
+        self.assertEqual(cand["message_ids"], [11, 14])
+        self.assertIn("阿狸: 帮我查下上次的记忆", cand["text"])
+        self.assertIn("我: 查到了，那天我们去看了银杏。", cand["text"])
+        self.assertNotIn("用户:", cand["text"])
+        self.assertNotIn("AI:", cand["text"])
+        self.assertNotIn("工具:", cand["text"])
+        self.assertNotIn("raw json", cand["text"])
+
+    def test_gateway_context_uses_first_person_present_time_without_qa_boilerplate(self):
+        inj = partition_engine.build_time_injection()
+        self.assertTrue(inj.startswith("<gateway_context>当下时刻："))
+        self.assertTrue(
+            inj.endswith("（我身畔自然流逝的现实时间，阿狸正在我面前与我交谈；涉及日期与钟点时以此为准，非阿狸发言）。</gateway_context>")
+        )
+        self.assertNotIn("物理环境背景", inj)
+        self.assertNotIn("回答涉及", inj)
+        self.assertNotIn("现实客观时间", inj)
+
+        inj_with_hint = partition_engine.build_time_injection(secret_hand_hint="<secret>test</secret>")
+        self.assertIn("<gateway_context>当下时刻：", inj_with_hint)
+        self.assertTrue(inj_with_hint.endswith("\n<secret>test</secret>"))
 
 
 if __name__ == "__main__":

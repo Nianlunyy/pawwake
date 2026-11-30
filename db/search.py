@@ -883,7 +883,7 @@ async def _keyword_session_scores(conn, kw, pool_size: int,
     ctes, params = _keyword_score_ctes(
         kw,
         1,
-        f"c.deleted_at IS NULL {exclusion_sql}",
+        f"c.deleted_at IS NULL AND c.role IN ('user', 'assistant') {exclusion_sql}",
         use_tsv,
         kept_exact_terms,
     )
@@ -940,6 +940,7 @@ async def _semantic_session_scores(conn, query_embedding: list, pool_size: int,
                            created_at
                     FROM conversations
                     WHERE deleted_at IS NULL
+                      AND role IN ('user', 'assistant')
                       AND embedding IS NOT NULL {exclusion_sql}
                     ORDER BY embedding <=> $1::vector
                     LIMIT ${ranked_limit_index}
@@ -970,6 +971,7 @@ async def _semantic_session_scores(conn, query_embedding: list, pool_size: int,
         f"""SELECT session_id, created_at, embedding_json
             FROM conversations
             WHERE deleted_at IS NULL
+              AND role IN ('user', 'assistant')
               AND embedding_json IS NOT NULL {exclusion_sql}""",
         *params,
     )
@@ -1138,7 +1140,7 @@ async def search_chat_fragments(
             keyword_ctes, keyword_args = _keyword_score_ctes(
                 keyword_weights,
                 2,
-                "c.session_id = ANY($1::text[]) AND c.deleted_at IS NULL",
+                "c.session_id = ANY($1::text[]) AND c.deleted_at IS NULL AND c.role IN ('user', 'assistant')",
                 use_tsv,
                 exact_terms,
             )
@@ -1168,6 +1170,7 @@ async def search_chat_fragments(
                            {detail_column}
                     FROM conversations c LEFT JOIN hits h ON h.id = c.id
                     WHERE c.session_id = ANY($1::text[]) AND c.deleted_at IS NULL
+                          AND c.role IN ('user', 'assistant')
                           {prefix_sql}
                     ORDER BY c.session_id, c.created_at ASC, c.id ASC""",
                 *params,
@@ -1273,7 +1276,7 @@ async def search_chat_fragments(
                            THEN content ELSE LEFT(content, 201) END AS content,
                       created_at
                FROM conversations
-               WHERE id = ANY($1::int[]) AND deleted_at IS NULL""",
+               WHERE id = ANY($1::int[]) AND deleted_at IS NULL AND role IN ('user', 'assistant')""",
             needed_ids,
             full_content_ids,
         ) if needed_ids else []
