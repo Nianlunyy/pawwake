@@ -523,6 +523,34 @@ async def init_tables():
             WHERE remind_at IS NOT NULL AND reminder_delivered_at IS NULL;
         """)
 
+        # 跨端 MCP 投递收件箱（纯轻量文本表，不建向量列）
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS mcp_deliveries (
+                id                  SERIAL PRIMARY KEY,
+                title               TEXT NOT NULL,
+                brief               TEXT NOT NULL,
+                full_content        TEXT NOT NULL DEFAULT '',
+                tags                JSONB NOT NULL DEFAULT '[]'::jsonb,
+                source              TEXT NOT NULL DEFAULT 'gemini_official',
+                mode                TEXT NOT NULL DEFAULT 'inbox',
+                status              TEXT NOT NULL DEFAULT 'unread',
+                content_hash        TEXT NOT NULL DEFAULT '',
+                target_session_id   TEXT DEFAULT NULL,
+                injected_message_id INTEGER DEFAULT NULL,
+                saved_memory_id     INTEGER DEFAULT NULL,
+                created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mcp_deliveries_status_created
+            ON mcp_deliveries (status, created_at DESC, id DESC);
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mcp_deliveries_hash_created
+            ON mcp_deliveries (content_hash, created_at DESC);
+        """)
+
         # 尝试启用pgvector扩展（向量搜索）
         try:
             await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")

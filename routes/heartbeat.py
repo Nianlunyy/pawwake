@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 import heartbeat_service
 import shared
 from db import conversations as db_conversations
+from db import deliveries as db_deliveries
 from routes import chat as chat_routes
 
 router = APIRouter()
@@ -96,8 +97,19 @@ async def api_proactive_messages(
     """按自增 ID 增量拉取自主唤醒消息，供 Cuplivo 无弹窗同步（断流恢复时带 recover_since_ms）。"""
     try:
         target_sid = (session_id or "").strip() or await heartbeat_service.resolve_target_session_id()
+        unread_deliveries_count = 0
+        try:
+            unread_deliveries_count = await db_deliveries.count_unread_deliveries()
+        except Exception:
+            unread_deliveries_count = 0
         if not target_sid:
-            return {"status": "ok", "session_id": "", "messages": [], "latest_id": after_id}
+            return {
+                "status": "ok",
+                "session_id": "",
+                "messages": [],
+                "latest_id": after_id,
+                "unread_deliveries_count": unread_deliveries_count,
+            }
         extra_kwargs = {"recover_since_ms": recover_since_ms} if recover_since_ms and recover_since_ms > 0 else {}
         msgs = await db_conversations.get_proactive_messages_since(
             target_sid,
@@ -111,6 +123,7 @@ async def api_proactive_messages(
             "session_id": target_sid,
             "messages": msgs,
             "latest_id": latest_id,
+            "unread_deliveries_count": unread_deliveries_count,
         }
     except Exception:
         return shared._api_failure("拉取增量唤醒消息失败", messages=[])

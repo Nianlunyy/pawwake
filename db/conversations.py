@@ -108,7 +108,7 @@ async def save_message(
         else None
     )
     msg_type = (message_type or "normal").strip() or "normal"
-    if msg_type == "proactive_event":
+    if msg_type in ("proactive_event", "mcp_handoff"):
         skip_memory_extract = True
     meta_json = (
         json.dumps(proactive_meta, ensure_ascii=False)
@@ -1742,7 +1742,7 @@ async def get_proactive_messages_since(
                      AND deleted_at IS NULL
                      AND id > $2
                      AND (
-                       COALESCE(message_type, 'normal') IN ('proactive_chat', 'proactive_event')
+                       COALESCE(message_type, 'normal') IN ('proactive_chat', 'proactive_event', 'mcp_handoff')
                        OR (
                          role = 'assistant'
                          AND COALESCE(message_type, 'normal') = 'normal'
@@ -1765,7 +1765,7 @@ async def get_proactive_messages_since(
                    WHERE session_id = $1
                      AND deleted_at IS NULL
                      AND id > $2
-                     AND COALESCE(message_type, 'normal') IN ('proactive_chat', 'proactive_event')
+                     AND COALESCE(message_type, 'normal') IN ('proactive_chat', 'proactive_event', 'mcp_handoff')
                    ORDER BY id ASC
                    LIMIT $3""",
                 session_id,

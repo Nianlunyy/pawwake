@@ -9,6 +9,7 @@ import shared
 import xhs_client
 from db import core as db_core
 from db import conversations as db_conversations
+from db import deliveries as db_deliveries
 from db import memories as db_memories
 from db import search as db_search
 from db import secret_cards as db_secret_cards
@@ -677,6 +678,68 @@ async def get_xiaohongshu_user_notes(target: str, limit: int = 8) -> dict:
         "user_id": res["user_id"],
         "count": res["count"],
         "content": res["formatted_text"],
+    }
+
+
+@server.tool(
+    description=(
+        "将当前在外部客户端（如 Gemini 官端）讨论的内容打包投递到用户的 Cuplivo 前端。"
+        "与 add_memory 的区别：add_memory 用于沉淀长期事实或情感记忆；本工具用于把本次讨论的主题、结论或方案实时打包传到前端供查看或继续聊。"
+        "【省 Token 双层打包规范】：\n"
+        "- brief（必填）：请用 150~300 字写出高密度核心结论与上下文提要，供前端 AI 省流读取；\n"
+        "- full_content（选填）：放完整整理稿、关键原话、代码或清单（仅给用户在前端界面展开阅读，不会直接塞给前端 API）；\n"
+        "- mode（默认 'inbox'）：默认投递到前端「官端收件箱」（主会话 0 Token，由用户在前端决定引用、编辑或转存）；"
+        "仅当用户明确表示“直接发到主对话里 / 我马上切过去接着聊”时传 mode='chat'，以双层瘦身胶囊写入主会话。\n"
+        "- 若你当前本身就在 Cuplivo 主对话中直接与用户聊天，请勿调用本工具。"
+    )
+)
+async def deliver_to_frontend(
+    title: str,
+    brief: str,
+    full_content: str = "",
+    mode: str = "inbox",
+    tags: list[str] | None = None,
+    session_id: str | None = None,
+    source: str = "gemini_official",
+) -> dict:
+    if not shared.DATABASE_ENABLED:
+        raise ValueError("数据库未启用")
+    created = await db_deliveries.create_delivery(
+        title=title,
+        brief=brief,
+        full_content=full_content,
+        tags=tags,
+        source=source,
+        mode=mode,
+        target_session_id=session_id,
+    )
+    delivery = created["delivery"]
+    status = created["status"]
+
+    if delivery["mode"] == "chat" and status == "created":
+        injected = await db_deliveries.inject_delivery_to_session(
+            delivery["id"],
+            session_id=session_id,
+        )
+        return {
+            "status": "delivered_to_chat",
+            "delivery": injected["delivery"],
+            "injected_message_id": injected["message"]["id"],
+            "target_session_id": injected["message"]["session_id"],
+            "message": "已打包并直接以双层瘦身胶囊写入主对话流（前端切回即可见，仅精简摘要进入上下文）。",
+        }
+
+    if status == "duplicate":
+        return {
+            "status": "duplicate",
+            "delivery": delivery,
+            "message": "60 秒内已投递过相同内容的包裹，已自动去重。",
+        }
+
+    return {
+        "status": "delivered_to_inbox",
+        "delivery": delivery,
+        "message": "已打包投递至前端「官端收件箱」（主会话 0 Token，可在前端输入框 + 号菜单查看、编辑或带入提问）。",
     }
 
 

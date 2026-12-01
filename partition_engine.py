@@ -897,6 +897,18 @@ def _proactive_history_prefix(msg: dict) -> str:
             event_title = str(p_meta.get("event_title") or "").strip()
         title_part = f"《{event_title}》" if event_title else ""
         return f"[{time_label}你独自一人时的后台手账{title_part}（未发给阿狸，仅作心底刚发生过的小事与探索留痕，除非话头聊到否则绝不主动提起）]"
+    if msg_type == "mcp_handoff":
+        handoff_title = ""
+        p_meta = msg.get("proactive_meta")
+        if isinstance(p_meta, str):
+            try:
+                p_meta = json.loads(p_meta)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                p_meta = None
+        if isinstance(p_meta, dict):
+            handoff_title = str(p_meta.get("title") or "").strip()
+        title_part = f"《{handoff_title}》" if handoff_title else ""
+        return f"[{time_label}从 Gemini 官端打包同步过来的对话摘要{title_part}（用户主动同步给你的跨端背景，自然承接即可）]"
     return ""
 
 
@@ -987,7 +999,7 @@ def _prepare_zone_messages(
         if drop_tool_calls and msg.get("role") == "tool":
             continue
         msg_type = msg.get("message_type") or "normal"
-        if drop_proactive_events and msg_type == "proactive_event":
+        if drop_proactive_events and msg_type in ("proactive_event", "mcp_handoff"):
             continue
         m = _strip_internal_fields(msg, drop_tool_calls=drop_tool_calls)
         if drop_empty_assistant and m.get("role") == "assistant":
