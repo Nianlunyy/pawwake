@@ -205,17 +205,20 @@ class AgyBridgeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChatRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
-    def _make_request(self, body: dict) -> Request:
+    def _make_request(self, body: dict, headers: list[tuple[bytes, bytes]] | None = None) -> Request:
         raw_body = json.dumps(body).encode("utf-8")
 
         async def mock_receive():
             return {"type": "http.request", "body": raw_body, "more_body": False}
 
+        req_headers = [(b"content-type", b"application/json")]
+        if headers:
+            req_headers.extend(headers)
         scope = {
             "type": "http",
             "method": "POST",
             "path": "/v1/chat/completions",
-            "headers": [(b"content-type", b"application/json")],
+            "headers": req_headers,
         }
         return Request(scope, receive=mock_receive)
 
@@ -334,6 +337,50 @@ class ChatRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("agy/gemini-4-carbon-medium", ids)
         self.assertIn("agy/claude-opus-5-5", ids)
         self.assertIn("agy/claude-opus-5-5-high", ids)
+
+    async def test_agy_model_on_skip_log_or_auto_wake_rewrites_to_default_model(self):
+        for hdr_name, hdr_val in (
+            (b"x-skip-conversation-log", b"true"),
+            (b"x-auto-wake", b"true"),
+        ):
+            req_body = {
+                "model": "agy/gemini-4-carbon-medium",
+                "stream": False,
+                "messages": [{"role": "user", "content": "测试辅助请求"}],
+            }
+            captured_models = []
+
+            async def fake_post(client, url, api_key, body, **kwargs):
+                captured_models.append(body.get("model"))
+                return MagicMock(
+                    status_code=200,
+                    json=lambda: {
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                    },
+                )
+
+            run_collect_mock = AsyncMock()
+            with patch.object(agy_bridge.hub, "is_online", return_value=True), \
+                 patch.object(agy_bridge.hub, "run_turn_collect", run_collect_mock), \
+                 patch.object(shared, "DEFAULT_MODEL", "google/gemini-4-neon"), \
+                 patch.object(shared, "DATABASE_ENABLED", False), \
+                 patch.object(shared, "MEMORY_ENABLED", False), \
+                 patch.object(shared, "CACHE_PARTITION_ENABLED", False), \
+                 patch.object(shared, "FORCE_STREAM", False), \
+                 patch.object(shared, "API_BASE_URL", "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi/chat/completions"), \
+                 patch.object(shared, "API_KEY", "test-key"), \
+                 patch.object(shared, "get_vertex_access_token", return_value="tok"), \
+                 patch.object(shared, "get_system_prompt", AsyncMock(return_value="")), \
+                 patch.object(chat_routes, "_post_chat_completion_with_429_retry", fake_post), \
+                 patch.object(chat_routes, "_save_envelope_snapshot_safe", AsyncMock()):
+                resp = await chat_routes.chat_completions(
+                    self._make_request(req_body, headers=[(hdr_name, hdr_val)])
+                )
+
+            self.assertEqual(resp.status_code, 200)
+            run_collect_mock.assert_not_called()
+            self.assertEqual(captured_models, ["google/gemini-4-neon"])
 
 
 class AgyBoxLocalSafetyAndProcessTests(unittest.IsolatedAsyncioTestCase):

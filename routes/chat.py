@@ -1296,6 +1296,18 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                             await lease_keeper
                         except (asyncio.CancelledError, Exception):
                             pass
+    elif agy_bridge.is_agy_model(model):
+        fb_model = (shared.DEFAULT_MODEL or "").strip()
+        if not fb_model or agy_bridge.is_agy_model(fb_model):
+            await _release_reminder_claims(pending_reminder_claims)
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"message": "辅助/唤醒请求携带 agy/* 模型，且未配置可用的 DEFAULT_MODEL 回退模型", "type": "agy_aux_no_fallback"}},
+            )
+        reason_label = "标题/跳过存储" if skip_conversation_log else "自动唤醒"
+        print(f"🪂 {req_prefix}{reason_label}请求携带 {model}，自动改写为默认模型: {fb_model}", flush=True)
+        model = fb_model
+        body["model"] = fb_model
 
     # ---------- 转发请求 ----------
     headers = shared.build_chat_completion_headers(shared.API_BASE_URL, shared.API_KEY)
