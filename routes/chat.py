@@ -21,6 +21,7 @@ import shared
 import partition_engine
 import memory_pipeline
 import thought_guard
+import agy_bridge
 from db import core as db_core
 from db import search as db_search
 from db import conversations as db_conversations
@@ -286,15 +287,36 @@ async def health_check():
 
 @router.get("/v1/models")
 async def list_models():
-    """模型列表（让客户端不报错）"""
+    """模型列表（包含默认模型，以及盒子在线时自动上报的 agy/* 模型）。"""
     models = []
+    seen_ids = set()
     if shared.DEFAULT_MODEL:
+        seen_ids.add(shared.DEFAULT_MODEL)
         models.append({
             "id": shared.DEFAULT_MODEL,
             "object": "model",
             "created": 1700000000,
             "owned_by": "pawwake",
         })
+    if agy_bridge.hub.is_online():
+        status = agy_bridge.hub.status()
+        candidates = ["default"]
+        for raw_m in status.get("models") or []:
+            family, _ = agy_bridge.parse_agy_model_spec(raw_m)
+            if family and family not in candidates:
+                candidates.append(family)
+            if raw_m not in candidates:
+                candidates.append(raw_m)
+        for item in candidates:
+            mid = f"agy/{item}"
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                models.append({
+                    "id": mid,
+                    "object": "model",
+                    "created": 1700000000,
+                    "owned_by": "pawwake-agy-box",
+                })
     return {
         "object": "list",
         "data": models,
@@ -1012,6 +1034,269 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
     if shared.CACHE_PARTITION_ENABLED and not partition_engine._is_anthropic_model(model):
         partition_engine._strip_cache_control(body.get("messages", []))
 
+    is_stream = body.get("stream", False)
+    if shared.FORCE_STREAM and not is_stream:
+        is_stream = True
+        body["stream"] = True
+        print(f"⚡ 强制开启流式传输（FORCE_STREAM=true）")
+
+    # 读取 X-Thinking-Level 请求头（提前到 AGY 分流之前，供双轨共用）
+    effective_effort = shared.REASONING_EFFORT
+    effort_source = "default"
+    req_prefix = f"req={req_id} " if req_id else ""
+    try:
+        raw_header = request.headers.get("X-Thinking-Level")
+        if raw_header is not None:
+            cleaned_header = raw_header.strip().lower()
+            if cleaned_header in {"minimal", "low", "medium", "high", "xhigh"}:
+                effective_effort = cleaned_header
+                effort_source = "header"
+            else:
+                try:
+                    logger.warning(f"⚠️ {req_prefix}忽略非法 X-Thinking-Level 头值: {raw_header!r}，沿用默认: {shared.REASONING_EFFORT}")
+                except Exception:
+                    pass
+    except Exception as e:
+        effective_effort = shared.REASONING_EFFORT
+        effort_source = "default"
+        try:
+            logger.warning(f"⚠️ {req_prefix}读取 X-Thinking-Level 头异常: {e}，沿用默认")
+        except Exception:
+            pass
+
+    # ---------- AGY ACP 云端盒子通道（仅 model 以 agy/ 开头且非心跳/标题请求时介入） ----------
+    if agy_bridge.is_agy_model(model) and not skip_conversation_log and not is_auto_wake:
+        def _resolve_vertex_fallback() -> tuple[str, dict]:
+            fb_model = (shared.DEFAULT_MODEL or "").strip()
+            if not fb_model or agy_bridge.is_agy_model(fb_model):
+                return "", {}
+            fb_body = dict(body)
+            fb_body["model"] = fb_model
+            if shared.is_vertex_endpoint() and "/" not in fb_body["model"]:
+                fb_body["model"] = f"google/{fb_body['model']}"
+            fb_effort = "high" if effective_effort == "xhigh" else effective_effort
+            if fb_effort:
+                fb_body.pop("reasoning_effort", None)
+                fb_body.pop("google", None)
+                if shared.is_vertex_endpoint():
+                    fb_body["google"] = {
+                        "thinking_config": {
+                            "thinking_level": fb_effort,
+                            "include_thoughts": True,
+                        }
+                    }
+                else:
+                    fb_body["reasoning_effort"] = fb_effort
+            return fb_model, fb_body
+
+        if not agy_bridge.hub.is_online():
+            fb_model, _ = _resolve_vertex_fallback()
+            if not fb_model:
+                await _release_reminder_claims(pending_reminder_claims)
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": {"message": "AGY 盒子当前离线，且未配置 DEFAULT_MODEL 回退模型", "type": "agy_box_offline"}},
+                )
+            print(f"🪂 {req_prefix}AGY 盒子离线，自动回退 Vertex 默认模型: {fb_model}", flush=True)
+            model = fb_model
+            body["model"] = fb_model
+        else:
+            agy_payload = agy_bridge.build_agy_turn_payload(
+                body.get("messages", []),
+                session_id=session_id,
+                model=model,
+                thought_level=effective_effort,
+                turn_id=f"{req_id}_{uuid.uuid4().hex[:8]}",
+            )
+            if is_stream:
+                async def _agy_stream_with_fallback():
+                    delivered_ok = False
+                    fell_back = False
+                    fallback_state = {"terminal": False, "phase": "等上游响应头", "completed": False}
+                    lease_keeper = _start_reminder_lease_keeper(pending_reminder_claims)
+                    full_text_parts: list[str] = []
+                    full_reason_parts: list[str] = []
+                    agy_usage: dict = {}
+                    result_out: dict = {}
+                    sent_role = False
+                    try:
+                        try:
+                            async for ev_type, ev_val in agy_bridge.hub.stream_turn_events(
+                                agy_payload,
+                                user_message=user_message,
+                                result_out=result_out,
+                            ):
+                                if ev_type == "thought":
+                                    full_reason_parts.append(ev_val)
+                                    delta_obj = {"reasoning_content": ev_val}
+                                    if not sent_role:
+                                        delta_obj["role"] = "assistant"
+                                        sent_role = True
+                                    payload = json.dumps(
+                                        {"id": f"chatcmpl-{req_id}", "object": "chat.completion.chunk", "model": model,
+                                         "choices": [{"index": 0, "delta": delta_obj}]},
+                                        ensure_ascii=False,
+                                    )
+                                    yield f"data: {payload}\n\n".encode("utf-8")
+                                elif ev_type == "text":
+                                    full_text_parts.append(ev_val)
+                                    delta_obj = {"content": ev_val}
+                                    if not sent_role:
+                                        delta_obj["role"] = "assistant"
+                                        sent_role = True
+                                    payload = json.dumps(
+                                        {"id": f"chatcmpl-{req_id}", "object": "chat.completion.chunk", "model": model,
+                                         "choices": [{"index": 0, "delta": delta_obj}]},
+                                        ensure_ascii=False,
+                                    )
+                                    yield f"data: {payload}\n\n".encode("utf-8")
+                                elif ev_type == "done":
+                                    agy_usage = ev_val if isinstance(ev_val, dict) else {}
+                                    fr_payload = json.dumps(
+                                        {"id": f"chatcmpl-{req_id}", "object": "chat.completion.chunk", "model": model,
+                                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                         **({"usage": agy_usage} if agy_usage else {})},
+                                        ensure_ascii=False,
+                                    )
+                                    yield f"data: {fr_payload}\n\n".encode("utf-8")
+                                    yield b"data: [DONE]\n\n"
+                                    delivered_ok = True
+                        except agy_bridge.AgyPreStreamFallbackError as fb_exc:
+                            fb_model, fb_body = _resolve_vertex_fallback()
+                            print(f"🪂 {req_prefix}AGY 通道首字节前异常 ({fb_exc})，尝试无感回退 Vertex ({fb_model or '未配置'})", flush=True)
+                            if not fb_model:
+                                err_payload = json.dumps(
+                                    {"error": {"message": f"AGY 盒子异常且无回退模型: {fb_exc}", "type": "agy_box_error", "code": 503}},
+                                    ensure_ascii=False,
+                                )
+                                yield f"data: {err_payload}\n\n".encode("utf-8")
+                                yield b"data: [DONE]\n\n"
+                            else:
+                                fell_back = True
+                                fb_headers = shared.build_chat_completion_headers(shared.API_BASE_URL, shared.API_KEY)
+                                yield b": keep-alive\n\n"
+                                async for chunk in _stream_and_capture_inner(
+                                    fb_headers,
+                                    fb_body,
+                                    session_id,
+                                    user_message,
+                                    fb_model,
+                                    extraction_context_messages,
+                                    skip_conversation_log,
+                                    tool_messages,
+                                    pending_fragment_ids,
+                                    extraction_round_count,
+                                    pending_memory_ids,
+                                    pending_reminder_claims,
+                                    fallback_state,
+                                    req_id=req_id,
+                                ):
+                                    yield chunk
+                                delivered_ok = bool(fallback_state.get("terminal"))
+                        except Exception as stream_exc:
+                            print(f"🔥 {req_prefix}AGY 流式输出中途异常: {stream_exc}", flush=True)
+                            err_payload = json.dumps(
+                                {"error": {"message": "AGY 通道输出中断，请重试", "type": "agy_stream_error", "code": 502}},
+                                ensure_ascii=False,
+                            )
+                            yield f"data: {err_payload}\n\n".encode("utf-8")
+                            yield b"data: [DONE]\n\n"
+
+                        if delivered_ok and not fell_back:
+                            final_msg = result_out.get("assistant_msg") or "".join(full_text_parts)
+                            final_reason = result_out.get("assistant_reasoning") or ("".join(full_reason_parts) or None)
+                            parsed_wake = None
+                            if "<next_wake" in final_msg.lower() or "<topic" in final_msg.lower():
+                                import heartbeat_service as _hb_service
+                                final_msg, parsed_wake = _hb_service.parse_and_strip_next_wake(final_msg)
+                                final_msg, _ = _hb_service.parse_and_strip_topic(final_msg)
+                            await _mark_pending_seen(session_id, pending_fragment_ids, pending_memory_ids)
+                            if shared.conversation_persistence_enabled() and (user_message or tool_messages):
+                                asyncio.create_task(
+                                    memory_pipeline.process_memories_background(
+                                        session_id,
+                                        user_message,
+                                        final_msg,
+                                        model,
+                                        context_messages=extraction_context_messages,
+                                        context_round_count=extraction_round_count,
+                                        skip_conversation_log=skip_conversation_log,
+                                        tool_messages=tool_messages,
+                                        assistant_reasoning=final_reason,
+                                        wake_alarm_spec=parsed_wake,
+                                        assistant_usage=agy_usage or None,
+                                    )
+                                )
+                    finally:
+                        _release_chat_busy(busy_ref)
+                        await _settle_reminder_claims(lease_keeper, pending_reminder_claims, delivered_ok)
+
+                return _streaming_response(_agy_stream_with_fallback(), pending_reminder_claims, busy_ref)
+            else:
+                delivered_ok = False
+                lease_keeper = _start_reminder_lease_keeper(pending_reminder_claims)
+                try:
+                    agy_msg, agy_reason, agy_usage = await agy_bridge.hub.run_turn_collect(
+                        agy_payload, user_message=user_message
+                    )
+                    parsed_wake = None
+                    if "<next_wake" in agy_msg.lower() or "<topic" in agy_msg.lower():
+                        import heartbeat_service as _hb_service
+                        agy_msg, parsed_wake = _hb_service.parse_and_strip_next_wake(agy_msg)
+                        agy_msg, _ = _hb_service.parse_and_strip_topic(agy_msg)
+                    await _mark_pending_seen(session_id, pending_fragment_ids, pending_memory_ids)
+                    delivered_ok = True
+                    if shared.conversation_persistence_enabled() and (user_message or tool_messages):
+                        asyncio.create_task(
+                            memory_pipeline.process_memories_background(
+                                session_id,
+                                user_message,
+                                agy_msg,
+                                model,
+                                context_messages=extraction_context_messages,
+                                context_round_count=extraction_round_count,
+                                skip_conversation_log=skip_conversation_log,
+                                tool_messages=tool_messages,
+                                assistant_reasoning=agy_reason,
+                                wake_alarm_spec=parsed_wake,
+                                assistant_usage=agy_usage or None,
+                            )
+                        )
+                    msg_payload: dict = {"role": "assistant", "content": agy_msg}
+                    if agy_reason:
+                        msg_payload["reasoning_content"] = agy_reason
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "id": f"chatcmpl-{req_id}",
+                            "object": "chat.completion",
+                            "created": int(time.time()),
+                            "model": model,
+                            "choices": [{"index": 0, "message": msg_payload, "finish_reason": "stop"}],
+                            "usage": agy_usage or {},
+                        },
+                    )
+                except agy_bridge.AgyPreStreamFallbackError as fb_exc:
+                    fb_model, _ = _resolve_vertex_fallback()
+                    if not fb_model:
+                        await _release_reminder_claims(pending_reminder_claims)
+                        return JSONResponse(
+                            status_code=503,
+                            content={"error": {"message": f"AGY 盒子异常且无回退模型: {fb_exc}", "type": "agy_box_error"}},
+                        )
+                    print(f"🪂 {req_prefix}非流式 AGY 异常 ({fb_exc})，无感回退 Vertex ({fb_model})", flush=True)
+                    model = fb_model
+                    body["model"] = fb_model
+                finally:
+                    if delivered_ok:
+                        await _settle_reminder_claims(lease_keeper, pending_reminder_claims, True)
+                    else:
+                        lease_keeper.cancel()
+                        try:
+                            await lease_keeper
+                        except (asyncio.CancelledError, Exception):
+                            pass
+
     # ---------- 转发请求 ----------
     headers = shared.build_chat_completion_headers(shared.API_BASE_URL, shared.API_KEY)
     if shared.is_vertex_endpoint():
@@ -1027,37 +1312,9 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             body["model"] = f"google/{body['model']}"
             print(f"🏷️ 已补全 Vertex publisher 前缀: model={body['model']}")
 
-    is_stream = body.get("stream", False)
-
-    # 强制流式传输（解决部分客户端不发stream=true的问题）
-    if shared.FORCE_STREAM and not is_stream:
-        is_stream = True
-        body["stream"] = True
-        print(f"⚡ 强制开启流式传输（FORCE_STREAM=true）")
-
     # 注入推理参数（解决客户端走网关时不带reasoning参数的问题）
-    effective_effort = shared.REASONING_EFFORT
-    effort_source = "default"
-    req_prefix = f"req={req_id} " if req_id else ""
-    try:
-        raw_header = request.headers.get("X-Thinking-Level")
-        if raw_header is not None:
-            cleaned_header = raw_header.strip().lower()
-            if cleaned_header in {"minimal", "low", "medium", "high"}:
-                effective_effort = cleaned_header
-                effort_source = "header"
-            else:
-                try:
-                    logger.warning(f"⚠️ {req_prefix}忽略非法 X-Thinking-Level 头值: {raw_header!r}，沿用默认: {shared.REASONING_EFFORT}")
-                except Exception:
-                    pass
-    except Exception as e:
-        effective_effort = shared.REASONING_EFFORT
-        effort_source = "default"
-        try:
-            logger.warning(f"⚠️ {req_prefix}读取 X-Thinking-Level 头异常: {e}，沿用默认")
-        except Exception:
-            pass
+    if effective_effort == "xhigh":
+        effective_effort = "high"
 
     if effective_effort and not skip_conversation_log:
         body.pop("reasoning_effort", None)
@@ -1104,7 +1361,12 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
     # =========================================================================
 
     # 保存顶层环境镜像快照（供后台自主唤醒复用与主聊天完全一致的 client_sys + tools，死守 BP1 前缀缓存）
-    if shared.CACHE_PARTITION_ENABLED and shared.DATABASE_ENABLED and not skip_conversation_log:
+    if (
+        shared.CACHE_PARTITION_ENABLED
+        and shared.DATABASE_ENABLED
+        and not skip_conversation_log
+        and not agy_bridge.is_agy_model(model)
+    ):
         try:
             cuplivo_origin = str(request.headers.get("X-Cuplivo-Origin") or "").strip().rstrip("/")
             if cuplivo_origin:

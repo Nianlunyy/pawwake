@@ -1,0 +1,21 @@
+[Unit]
+Description=Pawwake AGY ACP Cloud Box
+After=network-online.target warp-svc.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pawwake-box
+Group=pawwake-box
+WorkingDirectory=/opt/pawwake-agy-box
+EnvironmentFile=/etc/pawwake-agy-box/env
+ExecStart=/opt/pawwake-agy-box/venv/bin/python -m agy_box.main
+Restart=always
+RestartSec=5
+MemoryHigh=750M
+MemoryMax=1536M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

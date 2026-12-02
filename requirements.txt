@@ -46,3 +46,4 @@ typing-inspection==0.4.4
 urllib3==2.8.0
 # 与 Starlette 1.8.x 配合需要 uvicorn>=0.32.1，否则流式响应的客户端断线检测失效
 uvicorn==0.54.0
+websockets==15.0.1

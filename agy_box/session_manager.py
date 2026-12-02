@@ -1,0 +1,475 @@
+"""Single-process ACP session manager for `agy_box` (1GB RAM safe)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import shutil
+import signal
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from agy_box.agent_profile import AGENT_NAME, write_workspace_files
+from agy_box.permissions import build_permission_outcome, scrub_secrets
+
+logger = logging.getLogger(__name__)
+
+_SAFE_CHILD_ENV_KEYS = (
+    "HOME",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+)
+
+
+def build_clean_agy_env(parent: dict[str, str] | None = None) -> dict[str, str]:
+    """Build child env for `agy`, keeping clean native IPv6 (excluding proxy env vars)."""
+    src = parent if parent is not None else os.environ
+    env: dict[str, str] = {"NO_COLOR": "1"}
+    for key in _SAFE_CHILD_ENV_KEYS:
+        if src.get(key):
+            env[key] = src[key]
+    if "HOME" not in env:
+        env["HOME"] = str(Path.home())
+    return env
+
+
+def hash_turn_item(role: str, content: str) -> str:
+    return hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
+
+
+class AcpSession:
+    """One live `agy acp` child process bound to an isolated temporary workspace."""
+
+    def __init__(
+        self,
+        *,
+        agy_bin: str,
+        session_id: str,
+        system_hash: str,
+        turn_hashes: list[str],
+        work_dir: Path,
+        loopback_mcp_url: str,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.agy_bin = agy_bin
+        self.session_id = session_id
+        self.system_hash = system_hash
+        self.synced_hashes = list(turn_hashes)
+        self.last_assistant_hash: str | None = None
+        self.work_dir = work_dir
+        self.loopback_mcp_url = loopback_mcp_url
+        self.env = env if env is not None else build_clean_agy_env()
+
+        self.proc: asyncio.subprocess.Process | None = None
+        self.acp_session_id: str | None = None
+        self.config_options: list[dict] = []
+        self.next_id = 0
+        self.stderr_tail = ""
+        self._stderr_task: asyncio.Task | None = None
+        self.last_used_mono = time.monotonic()
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+    async def start(self, *, initialize_timeout: float = 30.0) -> None:
+        cmd = [
+            self.agy_bin,
+            "acp",
+            "--process-per-session",
+            "--agent",
+            AGENT_NAME,
+            "--disable-telemetry",
+        ]
+        self.proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(self.work_dir),
+            env=self.env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+            limit=4 * 1024 * 1024,
+        )
+        self._stderr_task = asyncio.create_task(self._drain_stderr())
+
+        init = await self._request(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "pawwake-agy-box", "version": "1.0"},
+            },
+            timeout=initialize_timeout,
+        )
+        if init.get("protocolVersion") != 1:
+            raise RuntimeError(f"ACP 协议版本不兼容: {init.get('protocolVersion')}")
+
+        sess = await self._request(
+            "session/new",
+            {
+                "cwd": str(self.work_dir),
+                "mcpServers": [
+                    {
+                        "name": "pawwake",
+                        "type": "http",
+                        "url": self.loopback_mcp_url,
+                        "headers": [],
+                    }
+                ],
+            },
+            timeout=initialize_timeout,
+        )
+        self.acp_session_id = str(sess.get("sessionId") or "")
+        if not self.acp_session_id:
+            raise RuntimeError("ACP session/new 未返回 sessionId")
+        self.config_options = list(sess.get("configOptions") or [])
+        self.last_used_mono = time.monotonic()
+
+    async def _drain_stderr(self) -> None:
+        if self.proc is None or self.proc.stderr is None:
+            return
+        try:
+            while True:
+                chunk = await self.proc.stderr.read(4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="ignore")
+                self.stderr_tail = (self.stderr_tail + text)[-4000:]
+        except Exception:
+            pass
+
+    async def _send(self, payload: dict[str, Any]) -> None:
+        if self.proc is None or self.proc.stdin is None or self.proc.returncode is not None:
+            raise RuntimeError("agy acp 进程已退出")
+        line = (json.dumps({"jsonrpc": "2.0", **payload}, ensure_ascii=False) + "\n").encode("utf-8")
+        self.proc.stdin.write(line)
+        await self.proc.stdin.drain()
+
+    async def _read_message(self, timeout: float | None = None) -> dict[str, Any]:
+        if self.proc is None or self.proc.stdout is None:
+            raise RuntimeError("agy acp stdout 不可用")
+        while True:
+            coro = self.proc.stdout.readline()
+            raw = await (asyncio.wait_for(coro, timeout=timeout) if timeout else coro)
+            if not raw:
+                raise RuntimeError(
+                    f"agy acp 连接提前关闭 (code={self.proc.returncode}): {self.stderr_tail[-300:]}"
+                )
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                return msg
+
+    async def _request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        self.next_id += 1
+        req_id = self.next_id
+        await self._send({"id": req_id, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.5, deadline - time.monotonic())
+            msg = await self._read_message(timeout=rem)
+            if msg.get("method") == "session/request_permission" and "id" in msg:
+                outcome = build_permission_outcome(msg.get("params") or {}, server_name="pawwake")
+                await self._send({"id": msg["id"], "result": outcome})
+                continue
+            if msg.get("id") == req_id:
+                if "error" in msg and msg["error"]:
+                    err = msg["error"]
+                    raise RuntimeError(str(err.get("message") or err))
+                return msg.get("result") or {}
+
+    async def configure(self, model: str | None, thought_level: str | None) -> None:
+        if not self.acp_session_id:
+            return
+        current = {
+            str(o.get("id")): str(o.get("currentValue") or "")
+            for o in self.config_options
+            if isinstance(o, dict) and o.get("id")
+        }
+        updates: list[tuple[str, str]] = []
+        if model and model != "default" and current.get("model") != model:
+            updates.append(("model", model))
+        if thought_level and current.get("thought_level") != thought_level:
+            updates.append(("thought_level", thought_level))
+
+        for cfg_id, value in updates:
+            res = await self._request(
+                "session/set_config_option",
+                {"sessionId": self.acp_session_id, "configId": cfg_id, "value": value},
+                timeout=15.0,
+            )
+            if isinstance(res.get("configOptions"), list):
+                self.config_options = res["configOptions"]
+
+    async def prompt(
+        self,
+        *,
+        turn_id: str,
+        prompt_text: str,
+        images: list[dict[str, str]],
+        emit: Callable[[dict[str, Any]], Awaitable[None]],
+        timeout: float = 300.0,
+    ) -> None:
+        if not self.acp_session_id:
+            raise RuntimeError("ACP session 未初始化")
+
+        blocks: list[dict[str, Any]] = []
+        if prompt_text:
+            blocks.append({"type": "text", "text": prompt_text})
+        for img in images or []:
+            mime = str(img.get("mime_type") or "image/png")
+            data = str(img.get("data") or "")
+            if data:
+                blocks.append({"type": "image", "mimeType": mime, "data": data})
+        if not blocks:
+            blocks.append({"type": "text", "text": "继续"})
+
+        self.next_id += 1
+        req_id = self.next_id
+        await self._send(
+            {"id": req_id, "method": "session/prompt", "params": {"sessionId": self.acp_session_id, "prompt": blocks}}
+        )
+
+        deadline = time.monotonic() + timeout
+        assistant_parts: list[str] = []
+        while True:
+            rem = max(0.5, deadline - time.monotonic())
+            msg = await self._read_message(timeout=rem)
+            method = msg.get("method")
+
+            if method == "session/request_permission" and "id" in msg:
+                params = msg.get("params") or {}
+                outcome = build_permission_outcome(params, server_name="pawwake")
+                if outcome.get("outcome", {}).get("outcome") == "cancelled":
+                    logger.warning("拦截并拒绝非白名单权限请求: %s", json.dumps(params, ensure_ascii=False)[:240])
+                await self._send({"id": msg["id"], "result": outcome})
+                continue
+
+            if method == "session/update":
+                params = msg.get("params") or {}
+                if params.get("sessionId") != self.acp_session_id:
+                    continue
+                update = params.get("update") or {}
+                kind = update.get("sessionUpdate")
+                content = update.get("content") or {}
+
+                if kind == "agent_thought_chunk":
+                    txt = str(content.get("text") or "")
+                    if txt:
+                        await emit({"type": "thought", "turn_id": turn_id, "text": txt})
+                elif kind == "agent_message_chunk":
+                    txt = str(content.get("text") or "")
+                    if txt:
+                        assistant_parts.append(txt)
+                        await emit({"type": "text", "turn_id": turn_id, "text": txt})
+                elif kind in {"tool_call", "tool_call_update"}:
+                    title = str(update.get("title") or update.get("toolName") or "")
+                    await emit({"type": "tool_call", "turn_id": turn_id, "name": title})
+                continue
+
+            if msg.get("id") == req_id:
+                if "error" in msg and msg["error"]:
+                    err = msg["error"]
+                    raise RuntimeError(str(err.get("message") or err))
+                result = msg.get("result") or {}
+                stop_reason = result.get("stopReason")
+                if stop_reason not in {None, "end_turn"}:
+                    raise RuntimeError(f"ACP 会话异常结束: stopReason={stop_reason}")
+                final_text = "".join(assistant_parts).strip()
+                if final_text:
+                    self.last_assistant_hash = hash_turn_item("assistant", final_text)
+                self.last_used_mono = time.monotonic()
+                await emit({"type": "done", "turn_id": turn_id, "usage": result.get("usage") or {}})
+                return
+
+    async def close(self, grace_seconds: float = 3.0) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+            except Exception:
+                pass
+
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
+                except asyncio.TimeoutError:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        pass
+
+        if self._stderr_task is not None and not self._stderr_task.done():
+            self._stderr_task.cancel()
+            try:
+                await self._stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        shutil.rmtree(self.work_dir, ignore_errors=True)
+
+
+class SingleProcessSessionManager:
+    """Enforces `Semaphore(1)` serialization and at most 1 active `agy acp` process."""
+
+    def __init__(
+        self,
+        *,
+        agy_bin: str,
+        loopback_mcp_url: str,
+        idle_ttl_seconds: float = 1800.0,
+        session_factory: Callable[..., AcpSession] = AcpSession,
+        secrets_to_mask: tuple[str, ...] = (),
+    ) -> None:
+        self.agy_bin = agy_bin
+        self.loopback_mcp_url = loopback_mcp_url
+        self.idle_ttl_seconds = idle_ttl_seconds
+        self._session_factory = session_factory
+        self._secrets_to_mask = secrets_to_mask
+        self._sem = asyncio.Semaphore(1)
+        self._active: AcpSession | None = None
+
+    @property
+    def active_session(self) -> AcpSession | None:
+        return self._active
+
+    def can_resume(
+        self, session_id: str, system_hash: str, turn_hashes: list[str]
+    ) -> bool:
+        sess = self._active
+        if sess is None or not sess.is_alive():
+            return False
+        if sess.session_id != session_id or sess.system_hash != system_hash:
+            return False
+
+        synced = sess.synced_hashes
+        if turn_hashes == synced:
+            return True
+        if (
+            sess.last_assistant_hash
+            and len(turn_hashes) == len(synced) + 2
+            and turn_hashes[: len(synced)] == synced
+            and turn_hashes[-1] == sess.last_assistant_hash
+        ):
+            return True
+        return False
+
+    async def teardown_active(self, reason: str = "") -> None:
+        sess = self._active
+        self._active = None
+        if sess is not None:
+            logger.info("回收唯一 AGY ACP 子进程 (session=%s, reason=%s)", sess.session_id, reason)
+            await sess.close()
+
+    async def reap_if_idle(self) -> bool:
+        if self.idle_ttl_seconds <= 0 or self._active is None:
+            return False
+        if self._sem.locked():
+            return False
+        if (time.monotonic() - self._active.last_used_mono) >= self.idle_ttl_seconds:
+            async with self._sem:
+                if (
+                    self._active is not None
+                    and (time.monotonic() - self._active.last_used_mono) >= self.idle_ttl_seconds
+                ):
+                    await self.teardown_active("idle_ttl")
+                    return True
+        return False
+
+    async def run_turn(
+        self,
+        turn: dict[str, Any],
+        emit: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        turn_id = str(turn.get("turn_id") or "")
+        session_id = str(turn.get("session_id") or "default")
+        system_hash = str(turn.get("system_hash") or "")
+        turn_hashes = list(turn.get("turn_hashes") or [])
+        model = str(turn.get("model") or "default")
+        thought_level = str(turn.get("thought_level") or "") or None
+
+        async with self._sem:
+            try:
+                if self.can_resume(session_id, system_hash, turn_hashes):
+                    sess = self._active
+                    sess.synced_hashes = list(turn_hashes)
+                else:
+                    await self.teardown_active("session_switch_or_fingerprint_change")
+                    work_dir = Path(tempfile.mkdtemp(prefix="pawwake_agy_"))
+                    write_workspace_files(
+                        work_dir,
+                        system_prompt=str(turn.get("system_prompt") or ""),
+                        summary_blocks=list(turn.get("summary_blocks") or []),
+                        history_turns=list(turn.get("history_turns") or []),
+                        loopback_mcp_url=self.loopback_mcp_url,
+                    )
+                    sess = self._session_factory(
+                        agy_bin=self.agy_bin,
+                        session_id=session_id,
+                        system_hash=system_hash,
+                        turn_hashes=turn_hashes,
+                        work_dir=work_dir,
+                        loopback_mcp_url=self.loopback_mcp_url,
+                    )
+                    await sess.start()
+                    self._active = sess
+
+                await sess.configure(model=model, thought_level=thought_level)
+                await sess.prompt(
+                    turn_id=turn_id,
+                    prompt_text=str(turn.get("prompt_text") or ""),
+                    images=list(turn.get("images") or []),
+                    emit=emit,
+                )
+            except Exception as exc:
+                safe_msg = scrub_secrets(str(exc), *self._secrets_to_mask)[:400]
+                logger.warning("AGY 回合执行失败 (turn=%s): %s", turn_id, safe_msg)
+                await self.teardown_active("turn_error")
+                await emit({"type": "error", "turn_id": turn_id, "error": safe_msg})

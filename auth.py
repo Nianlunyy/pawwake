@@ -101,6 +101,32 @@ def verify_gateway_key(provided_key: str) -> bool:
     return matched
 
 
+def _verify_env_secret_list(env_name: str, provided_token: str) -> bool:
+    """Constant-time verification against comma-separated tokens in an environment variable."""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw or not provided_token:
+        return False
+    expected_items = [k.strip() for k in raw.split(",") if k.strip()]
+    if not expected_items:
+        return False
+    provided_bytes = provided_token.encode("utf-8")
+    matched = False
+    for expected in expected_items:
+        if secrets.compare_digest(provided_bytes, expected.encode("utf-8")):
+            matched = True
+    return matched
+
+
+def verify_agy_mcp_token(provided_token: str) -> bool:
+    """可选独立强随机 AGY_MCP_BEARER_TOKEN 校验（仅作用于 /mcp，与主 GATEWAY_SECRET 隔离）。"""
+    return _verify_env_secret_list("AGY_MCP_BEARER_TOKEN", provided_token)
+
+
+def verify_agy_box_token(provided_token: str) -> bool:
+    """可选独立强随机 AGY_BOX_TOKEN 校验（仅作用于 /ws/agy-box 反向 WebSocket 连接）。"""
+    return _verify_env_secret_list("AGY_BOX_TOKEN", provided_token)
+
+
 if not get_gateway_secrets():
     _warn_missing_secret_once()
 
@@ -187,7 +213,7 @@ async def gateway_auth_middleware(request: Request, call_next):
         scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
         if separator and scheme.lower() == "bearer":
             token_str = token.strip()
-            if verify_gateway_key(token_str) or verify_derived_token(token_str):
+            if verify_gateway_key(token_str) or verify_derived_token(token_str) or verify_agy_mcp_token(token_str):
                 return await call_next(request)
         base_url = get_public_base_url()
         www_auth = (
