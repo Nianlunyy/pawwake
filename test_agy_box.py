@@ -16,8 +16,8 @@ import auth
 import main as gateway_main
 import partition_engine
 import shared
-from agy_box import agent_profile, permissions
-from agy_box.session_manager import AcpSession, SingleProcessSessionManager, hash_turn_item
+from agy_box import agent_profile, main as agy_box_main, permissions
+from agy_box.session_manager import AcpSession, SingleProcessSessionManager, hash_turn_item, normalize_acp_usage
 from routes import chat as chat_routes
 
 
@@ -552,6 +552,129 @@ class AgyBoxLocalSafetyAndProcessTests(unittest.IsolatedAsyncioTestCase):
 
         await mgr.teardown_active("cleanup")
         self.assertTrue(created_sessions[1].closed)
+
+    def test_usage_normalization_and_quota_json_parser(self):
+        # 1. snake_case (agy CLI / ACP)
+        norm1 = normalize_acp_usage({
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "thinking_tokens": 500,
+            "cache_read_tokens": 900,
+            "total_tokens": 2000,
+        })
+        self.assertEqual(norm1["prompt_tokens"], 1200)
+        self.assertEqual(norm1["completion_tokens"], 300)
+        self.assertEqual(norm1["total_tokens"], 2000)
+        self.assertEqual(norm1["prompt_tokens_details"]["cached_tokens"], 900)
+        self.assertEqual(norm1["completion_tokens_details"]["reasoning_tokens"], 500)
+
+        # 2. camelCase (ACP) via agy_bridge.normalize_agy_usage
+        norm2 = agy_bridge.normalize_agy_usage({
+            "inputTokens": 800,
+            "outputTokens": 150,
+            "thoughtTokens": 250,
+            "cachedReadTokens": 600,
+        })
+        self.assertEqual(norm2["prompt_tokens"], 800)
+        self.assertEqual(norm2["completion_tokens"], 150)
+        self.assertEqual(norm2["total_tokens"], 1200)
+        self.assertEqual(norm2["prompt_tokens_details"]["cached_tokens"], 600)
+        self.assertEqual(norm2["completion_tokens_details"]["reasoning_tokens"], 250)
+
+        # 3. Empty / zero usage returns empty dict
+        self.assertEqual(agy_bridge.normalize_agy_usage({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}), {})
+
+        # 4. Real agy 1.5.22 `/usage --output-format json` payload
+        sample_stdout = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9846157431602478,
+                                    "reset_time": "2026-12-09T09:16:38Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.9384630918502808,
+                                    "reset_time": "2026-12-02T14:16:38Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Models within this group: Claude Opus 5.5",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        })
+        parsed = agy_box_main.parse_agy_usage_output(sample_stdout)
+        self.assertEqual(len(parsed["groups"]), 2)
+        self.assertEqual(parsed["groups"][0]["name"], "Gemini Models")
+        self.assertEqual(parsed["groups"][0]["buckets"][0]["remaining_percent"], 98.5)
+        self.assertEqual(parsed["groups"][0]["buckets"][1]["remaining_percent"], 93.8)
+        self.assertEqual(parsed["groups"][1]["buckets"][0]["remaining_percent"], 100.0)
+
+    async def test_hub_query_quota_roundtrip_and_cache(self):
+        hub = agy_bridge.AgyBoxHub()
+        ws = _FakeWebSocket()
+        await hub.register(ws, {"box_name": "gcp-e2"})
+
+        async def _responder():
+            for _ in range(50):
+                await asyncio.sleep(0.005)
+                if ws.sent and ws.sent[-1].get("type") == "quota_query":
+                    rid = ws.sent[-1]["request_id"]
+                    await hub.handle_message(
+                        ws,
+                        {
+                            "type": "quota_result",
+                            "request_id": rid,
+                            "quota": {"fetched_at": 1234, "groups": [{"name": "Gemini Models", "buckets": []}]},
+                        },
+                    )
+                    return
+
+        task = asyncio.create_task(_responder())
+        res = await hub.query_quota(force=False, timeout=5.0)
+        await task
+        self.assertTrue(res["online"])
+        self.assertFalse(res["cached"])
+        self.assertEqual(res["quota"]["groups"][0]["name"], "Gemini Models")
+
+        # Subsequent call within TTL returns cached result without another WS query
+        sent_before = len(ws.sent)
+        res2 = await hub.query_quota(force=False, timeout=5.0)
+        self.assertTrue(res2["cached"])
+        self.assertEqual(len(ws.sent), sent_before)
+
+        # Offline returns stale cached quota
+        await hub.unregister(ws)
+        res3 = await hub.query_quota(force=True, timeout=5.0)
+        self.assertFalse(res3["online"])
+        self.assertTrue(res3["stale"])
+        self.assertEqual(res3["quota"]["groups"][0]["name"], "Gemini Models")
 
 
 if __name__ == "__main__":

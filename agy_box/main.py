@@ -17,7 +17,7 @@ import websockets
 
 from agy_box.mcp_proxy import LocalMcpProxy
 from agy_box.permissions import scrub_secrets, verify_cli_settings
-from agy_box.session_manager import SingleProcessSessionManager
+from agy_box.session_manager import SingleProcessSessionManager, build_clean_agy_env
 
 logging.basicConfig(
     level=os.environ.get("AGY_BOX_LOG_LEVEL", "INFO"),
@@ -89,6 +89,130 @@ def _probe_agy_cli(agy_bin: str) -> tuple[str, list[str]]:
     return version, models
 
 
+def parse_agy_usage_output(stdout_text: str) -> dict:
+    """Parse stdout JSON of `agy --print /usage --output-format json`."""
+    raw_text = (stdout_text or "").strip()
+    if not raw_text:
+        raise ValueError("agy /usage 输出为空")
+    # 某些版本可能在 JSON 前后打印提示行，优先整段解析，失败时截取最外层 JSON 对象
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        start = raw_text.find("{")
+        end = raw_text.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("agy /usage 未返回合法 JSON")
+        parsed = json.loads(raw_text[start : end + 1])
+
+    if not isinstance(parsed, dict):
+        raise ValueError("agy /usage JSON 顶层不是对象")
+
+    cmd_obj = parsed.get("command") if isinstance(parsed.get("command"), dict) else {}
+    data_obj = cmd_obj.get("data") if isinstance(cmd_obj.get("data"), dict) else {}
+    raw_groups = data_obj.get("groups") if isinstance(data_obj.get("groups"), list) else []
+
+    groups: list[dict] = []
+    for grp in raw_groups:
+        if not isinstance(grp, dict):
+            continue
+        raw_buckets = grp.get("buckets") if isinstance(grp.get("buckets"), list) else []
+        buckets: list[dict] = []
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            raw_frac = b.get("remaining_fraction")
+            frac: float | None = None
+            pct: float | None = None
+            if isinstance(raw_frac, (int, float)) and not isinstance(raw_frac, bool):
+                frac = max(0.0, min(1.0, float(raw_frac)))
+                pct = round(frac * 100.0, 1)
+            buckets.append(
+                {
+                    "id": str(b.get("id") or ""),
+                    "name": str(b.get("name") or ""),
+                    "window": str(b.get("window") or ""),
+                    "remaining_fraction": frac,
+                    "remaining_percent": pct,
+                    "reset_time": str(b.get("reset_time") or ""),
+                    "description": str(b.get("description") or ""),
+                }
+            )
+        groups.append(
+            {
+                "name": str(grp.get("name") or ""),
+                "description": str(grp.get("description") or ""),
+                "buckets": buckets,
+            }
+        )
+
+    return {
+        "fetched_at": int(time.time()),
+        "description": str(data_obj.get("description") or ""),
+        "groups": groups,
+    }
+
+
+class AgyQuotaFetcher:
+    """Serialized, cached quota fetcher backed by `agy --print /usage --output-format json`."""
+
+    def __init__(
+        self,
+        agy_bin: str,
+        *,
+        cache_ttl: float = 60.0,
+        min_force_interval: float = 10.0,
+        timeout: float = 20.0,
+    ) -> None:
+        self.agy_bin = agy_bin
+        self.cache_ttl = cache_ttl
+        self.min_force_interval = min_force_interval
+        self.timeout = timeout
+        self._lock = asyncio.Lock()
+        self._cached: dict | None = None
+        self._cached_mono: float = 0.0
+
+    async def fetch(self, *, force: bool = False) -> dict:
+        async with self._lock:
+            now = time.monotonic()
+            age = now - self._cached_mono
+            if self._cached is not None:
+                if not force and age < self.cache_ttl:
+                    return self._cached
+                if force and age < self.min_force_interval:
+                    return self._cached
+
+            proc = await asyncio.create_subprocess_exec(
+                self.agy_bin,
+                "--print",
+                "/usage",
+                "--output-format",
+                "json",
+                env=build_clean_agy_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
+            except asyncio.TimeoutError as exc:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise RuntimeError("agy /usage 查询超时") from exc
+
+            stdout_text = (stdout_b or b"").decode("utf-8", errors="ignore")
+            stderr_text = (stderr_b or b"").decode("utf-8", errors="ignore").strip()
+            if proc.returncode != 0:
+                raise RuntimeError(f"agy /usage 失败 (code={proc.returncode}): {stderr_text[-200:]}")
+
+            quota = parse_agy_usage_output(stdout_text)
+            self._cached = quota
+            self._cached_mono = time.monotonic()
+            return quota
+
+
 async def run_box_forever() -> None:
     ws_url = os.environ["PAWWAKE_WS_URL"].strip()
     mcp_url = os.environ["PAWWAKE_MCP_URL"].strip()
@@ -115,6 +239,7 @@ async def run_box_forever() -> None:
         idle_ttl_seconds=idle_ttl,
         secrets_to_mask=(box_token, mcp_token),
     )
+    quota_fetcher = AgyQuotaFetcher(agy_bin=agy_bin)
 
     backoff = 2.0
     try:
@@ -192,6 +317,19 @@ async def run_box_forever() -> None:
                     elif mtype == "turn_cancel":
                         if active_turn_task and not active_turn_task.done():
                             active_turn_task.cancel()
+                    elif mtype == "quota_query":
+                        req_id = str(data.get("request_id") or "")
+                        force_flag = bool(data.get("force", False))
+
+                        async def _handle_quota(rid: str, force: bool) -> None:
+                            try:
+                                quota = await quota_fetcher.fetch(force=force)
+                                await _send_json({"type": "quota_result", "request_id": rid, "quota": quota})
+                            except Exception as q_exc:
+                                safe_qerr = scrub_secrets(str(q_exc), box_token, mcp_token)
+                                await _send_json({"type": "quota_result", "request_id": rid, "error": safe_qerr})
+
+                        asyncio.create_task(_handle_quota(req_id, force_flag))
                     elif mtype == "turn_start":
                         if active_turn_task and not active_turn_task.done():
                             await _send_json(

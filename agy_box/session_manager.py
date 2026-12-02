@@ -54,6 +54,82 @@ def hash_turn_item(role: str, content: str) -> str:
     return hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
 
 
+def _pick_int(obj: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        try:
+            num = int(val)
+        except (TypeError, ValueError):
+            continue
+        if num >= 0:
+            return num
+    return None
+
+
+def normalize_acp_usage(raw_usage: Any) -> dict[str, Any]:
+    """Normalize ACP / AGY CLI usage fields into standard OpenAI usage dict."""
+    if not isinstance(raw_usage, dict) or not raw_usage:
+        return {}
+
+    prompt = _pick_int(raw_usage, "prompt_tokens", "input_tokens", "inputTokens")
+    completion = _pick_int(raw_usage, "completion_tokens", "output_tokens", "outputTokens")
+    total = _pick_int(raw_usage, "total_tokens", "totalTokens")
+
+    p_details = raw_usage.get("prompt_tokens_details")
+    cached = _pick_int(p_details, "cached_tokens") if isinstance(p_details, dict) else None
+    if cached is None:
+        cached = _pick_int(
+            raw_usage,
+            "cache_read_tokens",
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cached_tokens",
+            "cachedTokens",
+            "prompt_cache_hit_tokens",
+        )
+
+    c_details = raw_usage.get("completion_tokens_details")
+    reasoning = _pick_int(c_details, "reasoning_tokens") if isinstance(c_details, dict) else None
+    if reasoning is None:
+        reasoning = _pick_int(
+            raw_usage,
+            "thinking_tokens",
+            "thoughtTokens",
+            "thought_tokens",
+            "reasoning_tokens",
+            "reasoningTokens",
+        )
+
+    if (
+        (prompt or 0) == 0
+        and (completion or 0) == 0
+        and (total or 0) == 0
+        and (cached or 0) == 0
+        and (reasoning or 0) == 0
+    ):
+        return {}
+
+    p_val = prompt or 0
+    c_val = completion or 0
+    r_val = reasoning or 0
+    t_val = total if (total is not None and total > 0) else (p_val + c_val + r_val)
+    if t_val < p_val + c_val:
+        t_val = p_val + c_val + r_val
+
+    out: dict[str, Any] = {
+        "prompt_tokens": p_val,
+        "completion_tokens": c_val,
+        "total_tokens": t_val,
+    }
+    if cached is not None and cached > 0:
+        out["prompt_tokens_details"] = {"cached_tokens": cached}
+    if r_val > 0:
+        out["completion_tokens_details"] = {"reasoning_tokens": r_val}
+    return out
+
+
 class AcpSession:
     """One live `agy acp` child process bound to an isolated temporary workspace."""
 
@@ -260,6 +336,7 @@ class AcpSession:
 
         deadline = time.monotonic() + timeout
         assistant_parts: list[str] = []
+        latest_update_usage: dict[str, Any] = {}
         while True:
             rem = max(0.5, deadline - time.monotonic())
             msg = await self._read_message(timeout=rem)
@@ -293,6 +370,11 @@ class AcpSession:
                 elif kind in {"tool_call", "tool_call_update"}:
                     title = str(update.get("title") or update.get("toolName") or "")
                     await emit({"type": "tool_call", "turn_id": turn_id, "name": title})
+                elif kind == "usage_update" or isinstance(update.get("usage"), dict):
+                    raw_u = update.get("usage") if isinstance(update.get("usage"), dict) else update
+                    norm_u = normalize_acp_usage(raw_u)
+                    if norm_u:
+                        latest_update_usage = norm_u
                 continue
 
             if msg.get("id") == req_id:
@@ -307,7 +389,10 @@ class AcpSession:
                 if final_text:
                     self.last_assistant_hash = hash_turn_item("assistant", final_text)
                 self.last_used_mono = time.monotonic()
-                await emit({"type": "done", "turn_id": turn_id, "usage": result.get("usage") or {}})
+                meta_obj = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+                raw_usage = result.get("usage") or meta_obj.get("usage") or {}
+                usage_payload = normalize_acp_usage(raw_usage) or latest_update_usage
+                await emit({"type": "done", "turn_id": turn_id, "usage": usage_payload})
                 return
 
     async def close(self, grace_seconds: float = 3.0) -> None:

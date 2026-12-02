@@ -38,6 +38,12 @@ async def get_agy_box_status():
     return agy_bridge.hub.status()
 
 
+@router.get("/api/agy-box/usage")
+async def get_agy_box_usage(force: bool = False):
+    """Query Antigravity remaining quota from the connected `agy_box`."""
+    return await agy_bridge.hub.query_quota(force=force)
+
+
 @router.post("/api/agy-box/disconnect")
 async def disconnect_agy_box():
     """Force-disconnect the currently attached `agy_box` WebSocket."""

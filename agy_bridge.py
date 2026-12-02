@@ -231,6 +231,82 @@ def build_agy_turn_payload(
     }
 
 
+def _pick_nonneg_int(obj: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        try:
+            num = int(val)
+        except (TypeError, ValueError):
+            continue
+        if num >= 0:
+            return num
+    return None
+
+
+def normalize_agy_usage(raw_usage: Any) -> dict[str, Any]:
+    """Normalize ACP / AGY usage dict into OpenAI-compatible usage structure."""
+    if not isinstance(raw_usage, dict) or not raw_usage:
+        return {}
+
+    prompt = _pick_nonneg_int(raw_usage, "prompt_tokens", "input_tokens", "inputTokens")
+    completion = _pick_nonneg_int(raw_usage, "completion_tokens", "output_tokens", "outputTokens")
+    total = _pick_nonneg_int(raw_usage, "total_tokens", "totalTokens")
+
+    p_details = raw_usage.get("prompt_tokens_details")
+    cached = _pick_nonneg_int(p_details, "cached_tokens") if isinstance(p_details, dict) else None
+    if cached is None:
+        cached = _pick_nonneg_int(
+            raw_usage,
+            "cache_read_tokens",
+            "cachedReadTokens",
+            "cached_read_tokens",
+            "cached_tokens",
+            "cachedTokens",
+            "prompt_cache_hit_tokens",
+        )
+
+    c_details = raw_usage.get("completion_tokens_details")
+    reasoning = _pick_nonneg_int(c_details, "reasoning_tokens") if isinstance(c_details, dict) else None
+    if reasoning is None:
+        reasoning = _pick_nonneg_int(
+            raw_usage,
+            "thinking_tokens",
+            "thoughtTokens",
+            "thought_tokens",
+            "reasoning_tokens",
+            "reasoningTokens",
+        )
+
+    if (
+        (prompt or 0) == 0
+        and (completion or 0) == 0
+        and (total or 0) == 0
+        and (cached or 0) == 0
+        and (reasoning or 0) == 0
+    ):
+        return {}
+
+    p_val = prompt or 0
+    c_val = completion or 0
+    r_val = reasoning or 0
+    t_val = total if (total is not None and total > 0) else (p_val + c_val + r_val)
+    if t_val < p_val + c_val:
+        t_val = p_val + c_val + r_val
+
+    out: dict[str, Any] = {
+        "prompt_tokens": p_val,
+        "completion_tokens": c_val,
+        "total_tokens": t_val,
+    }
+    if cached is not None and cached > 0:
+        out["prompt_tokens_details"] = {"cached_tokens": cached}
+    if r_val > 0:
+        out["completion_tokens_details"] = {"reasoning_tokens": r_val}
+    return out
+
+
 class AgyBoxHub:
     """In-memory single-box WebSocket hub managing active connection & turn streams."""
 
@@ -243,16 +319,22 @@ class AgyBoxHub:
         self._connected_at: float | None = None
         self._last_seen_at: float | None = None
         self._pending_turns: dict[str, asyncio.Queue] = {}
+        self._pending_quota: dict[str, asyncio.Future] = {}
+        self._cached_quota: dict | None = None
+        self._cached_quota_mono: float = 0.0
         self._lock = asyncio.Lock()
 
     async def register(self, ws: Any, hello_data: dict | None = None) -> None:
         old_ws = None
         old_queues: list[asyncio.Queue] = []
+        old_quota_futs: list[asyncio.Future] = []
         async with self._lock:
             if self._ws is not None and self._ws is not ws:
                 old_ws = self._ws
                 old_queues = list(self._pending_turns.values())
                 self._pending_turns.clear()
+                old_quota_futs = list(self._pending_quota.values())
+                self._pending_quota.clear()
             self._ws = ws
             now = time.monotonic()
             self._connected_at = now
@@ -261,6 +343,9 @@ class AgyBoxHub:
 
         for q in old_queues:
             await q.put({"type": "error", "error": "盒子连接已被新实例接管"})
+        for fut in old_quota_futs:
+            if not fut.done():
+                fut.set_result({"error": "盒子连接已被新实例接管"})
         if old_ws is not None:
             try:
                 await old_ws.close(code=4000, reason="Replaced by newer agy_box connection")
@@ -279,6 +364,7 @@ class AgyBoxHub:
 
     async def unregister(self, ws: Any) -> None:
         queues: list[asyncio.Queue] = []
+        quota_futs: list[asyncio.Future] = []
         async with self._lock:
             if self._ws is not ws:
                 return
@@ -286,8 +372,13 @@ class AgyBoxHub:
             self._connected_at = None
             queues = list(self._pending_turns.values())
             self._pending_turns.clear()
+            quota_futs = list(self._pending_quota.values())
+            self._pending_quota.clear()
         for q in queues:
             await q.put({"type": "error", "error": "AGY 盒子连接已断开"})
+        for fut in quota_futs:
+            if not fut.done():
+                fut.set_result({"error": "AGY 盒子连接已断开"})
 
     def touch(self) -> None:
         if self._ws is not None:
@@ -350,6 +441,16 @@ class AgyBoxHub:
             except Exception:
                 pass
             return
+        if msg_type == "quota_result":
+            req_id = str(data.get("request_id") or "")
+            async with self._lock:
+                fut = self._pending_quota.pop(req_id, None)
+                if isinstance(data.get("quota"), dict):
+                    self._cached_quota = data["quota"]
+                    self._cached_quota_mono = time.monotonic()
+            if fut is not None and not fut.done():
+                fut.set_result(data)
+            return
 
         turn_id = str(data.get("turn_id") or "")
         if not turn_id:
@@ -358,6 +459,78 @@ class AgyBoxHub:
             queue = self._pending_turns.get(turn_id)
         if queue is not None:
             await queue.put(data)
+
+    async def query_quota(
+        self,
+        *,
+        force: bool = False,
+        cache_ttl: float = 60.0,
+        timeout: float = 25.0,
+    ) -> dict[str, Any]:
+        """Query Antigravity account quota from the attached `agy_box`."""
+        now = time.monotonic()
+        if not force and self._cached_quota is not None and (now - self._cached_quota_mono) < cache_ttl:
+            return {
+                "online": self.is_online(),
+                "cached": True,
+                "stale": not self.is_online(),
+                "quota": self._cached_quota,
+            }
+
+        req_id = f"q_{uuid.uuid4().hex[:10]}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        async with self._lock:
+            if not self.is_online():
+                return {
+                    "online": False,
+                    "cached": self._cached_quota is not None,
+                    "stale": self._cached_quota is not None,
+                    "quota": self._cached_quota,
+                    "error": "AGY 盒子当前离线",
+                }
+            ws = self._ws
+            self._pending_quota[req_id] = fut
+
+        try:
+            await ws.send_json({"type": "quota_query", "request_id": req_id, "force": bool(force)})
+            res = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            async with self._lock:
+                self._pending_quota.pop(req_id, None)
+            return {
+                "online": self.is_online(),
+                "cached": self._cached_quota is not None,
+                "stale": self._cached_quota is not None,
+                "quota": self._cached_quota,
+                "error": "查询 Antigravity 额度超时",
+            }
+        except Exception as exc:
+            async with self._lock:
+                self._pending_quota.pop(req_id, None)
+            return {
+                "online": self.is_online(),
+                "cached": self._cached_quota is not None,
+                "stale": self._cached_quota is not None,
+                "quota": self._cached_quota,
+                "error": f"查询 Antigravity 额度失败: {exc}",
+            }
+
+        if isinstance(res, dict) and isinstance(res.get("quota"), dict):
+            return {
+                "online": True,
+                "cached": False,
+                "stale": False,
+                "quota": res["quota"],
+            }
+        err_msg = str(res.get("error") if isinstance(res, dict) else "查询失败")
+        return {
+            "online": self.is_online(),
+            "cached": self._cached_quota is not None,
+            "stale": self._cached_quota is not None,
+            "quota": self._cached_quota,
+            "error": err_msg,
+        }
 
     async def _start_turn(self, payload: dict) -> tuple[Any, asyncio.Queue]:
         turn_id = str(payload["turn_id"])
@@ -472,7 +645,7 @@ class AgyBoxHub:
 
                 if etype == "done":
                     if isinstance(event.get("usage"), dict):
-                        final_usage = event["usage"]
+                        final_usage = normalize_agy_usage(event["usage"])
                     full_text = "".join(full_text_parts).strip()
                     is_leaked = bool(full_text) and thought_guard.is_leaked_tool_reasoning_draft(
                         full_text,
