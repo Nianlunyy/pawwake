@@ -1138,6 +1138,17 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                                         ensure_ascii=False,
                                     )
                                     yield f"data: {payload}\n\n".encode("utf-8")
+                                elif ev_type == "tool_call" and isinstance(ev_val, dict):
+                                    delta_obj = {"server_tool_call": ev_val}
+                                    if not sent_role:
+                                        delta_obj["role"] = "assistant"
+                                        sent_role = True
+                                    payload = json.dumps(
+                                        {"id": f"chatcmpl-{req_id}", "object": "chat.completion.chunk", "model": model,
+                                         "choices": [{"index": 0, "delta": delta_obj}]},
+                                        ensure_ascii=False,
+                                    )
+                                    yield f"data: {payload}\n\n".encode("utf-8")
                                 elif ev_type == "text":
                                     full_text_parts.append(ev_val)
                                     delta_obj = {"content": ev_val}

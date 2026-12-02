@@ -50,6 +50,78 @@ def build_clean_agy_env(parent: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def _extract_acp_tool_text(val: Any, max_chars: int = 4000) -> str:
+    """Extract a readable string from ACP tool input/output fields."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val[:max_chars]
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), dict) and isinstance(item["content"].get("text"), str):
+                    parts.append(item["content"]["text"])
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False))
+            elif item is not None:
+                parts.append(str(item))
+        return "\n".join(p for p in parts if p)[:max_chars]
+    if isinstance(val, dict):
+        if isinstance(val.get("text"), str) and len(val) <= 2:
+            return val["text"][:max_chars]
+        return json.dumps(val, ensure_ascii=False)[:max_chars]
+    return str(val)[:max_chars]
+
+
+def _normalize_acp_tool_event(update: dict[str, Any], turn_id: str, fallback_seq: int) -> dict[str, Any]:
+    """Normalize ACP `tool_call` / `tool_call_update` payload into a compact WS event."""
+    call_id = str(update.get("toolCallId") or update.get("id") or f"agy_tc_{turn_id}_{fallback_seq}")
+    raw_name = str(update.get("toolName") or update.get("name") or update.get("title") or "").strip()
+    clean_name = raw_name
+    for prefix in ("mcp_pawwake_", "mcp__pawwake__"):
+        if clean_name.lower().startswith(prefix):
+            clean_name = clean_name[len(prefix):]
+            break
+
+    raw_status = str(update.get("status") or "").strip().lower()
+    if raw_status in {"completed", "done", "succeeded", "success"}:
+        status = "done"
+    elif raw_status in {"failed", "error", "cancelled", "canceled", "rejected"}:
+        status = "error"
+    else:
+        status = "executing"
+
+    raw_input = update.get("rawInput")
+    if raw_input is None:
+        raw_input = update.get("input")
+    if raw_input is None:
+        raw_input = update.get("arguments")
+    args_str = _extract_acp_tool_text(raw_input, max_chars=2000)
+
+    raw_output = update.get("rawOutput")
+    if raw_output is None:
+        raw_output = update.get("output")
+    if raw_output is None:
+        raw_output = update.get("result")
+    if raw_output is None and update.get("sessionUpdate") == "tool_call_update":
+        raw_output = update.get("content")
+    result_str = _extract_acp_tool_text(raw_output, max_chars=4000)
+
+    return {
+        "type": "tool_call",
+        "turn_id": turn_id,
+        "call_id": call_id,
+        "name": clean_name or raw_name or "tool",
+        "raw_name": raw_name,
+        "arguments": args_str,
+        "status": status,
+        "result": result_str,
+    }
+
+
 def hash_turn_item(role: str, content: str) -> str:
     return hashlib.sha256(f"{role}:{content}".encode("utf-8")).hexdigest()[:16]
 
@@ -337,6 +409,7 @@ class AcpSession:
         deadline = time.monotonic() + timeout
         assistant_parts: list[str] = []
         latest_update_usage: dict[str, Any] = {}
+        tool_seq = 0
         while True:
             rem = max(0.5, deadline - time.monotonic())
             msg = await self._read_message(timeout=rem)
@@ -368,8 +441,8 @@ class AcpSession:
                         assistant_parts.append(txt)
                         await emit({"type": "text", "turn_id": turn_id, "text": txt})
                 elif kind in {"tool_call", "tool_call_update"}:
-                    title = str(update.get("title") or update.get("toolName") or "")
-                    await emit({"type": "tool_call", "turn_id": turn_id, "name": title})
+                    tool_seq += 1
+                    await emit(_normalize_acp_tool_event(update, turn_id, tool_seq))
                 elif kind == "usage_update" or isinstance(update.get("usage"), dict):
                     raw_u = update.get("usage") if isinstance(update.get("usage"), dict) else update
                     norm_u = normalize_acp_usage(raw_u)

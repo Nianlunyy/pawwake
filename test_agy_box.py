@@ -17,7 +17,13 @@ import main as gateway_main
 import partition_engine
 import shared
 from agy_box import agent_profile, main as agy_box_main, permissions
-from agy_box.session_manager import AcpSession, SingleProcessSessionManager, hash_turn_item, normalize_acp_usage
+from agy_box.session_manager import (
+    AcpSession,
+    SingleProcessSessionManager,
+    _normalize_acp_tool_event,
+    hash_turn_item,
+    normalize_acp_usage,
+)
 from routes import chat as chat_routes
 
 
@@ -171,7 +177,7 @@ class AgyBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         async def _feed_leak():
             await asyncio.sleep(0.01)
-            await hub.handle_message(ws, {"type": "tool_call", "turn_id": "t_leak", "name": "mcp_pawwake_search_memories"})
+            await hub.handle_message(ws, {"type": "tool_call", "turn_id": "t_leak", "call_id": "c1", "name": "search_memories", "status": "executing"})
             await hub.handle_message(
                 ws,
                 {
@@ -187,13 +193,49 @@ class AgyBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         feeder = asyncio.create_task(_feed_leak())
         emitted_text = []
+        emitted_tools = []
         with self.assertRaises(agy_bridge.AgyPreStreamFallbackError):
             async for etype, val in hub.stream_turn_events(payload, user_message="查小红书"):
                 if etype == "text":
                     emitted_text.append(val)
+                elif etype == "tool_call":
+                    emitted_tools.append(val)
         await feeder
-        # Leaked draft never emitted!
+        # Leaked draft never emitted; tool_call details forwarded!
         self.assertEqual(emitted_text, [])
+        self.assertEqual(len(emitted_tools), 1)
+        self.assertEqual(emitted_tools[0]["name"], "search_memories")
+
+    def test_normalize_acp_tool_event_strips_prefix_and_maps_status(self):
+        ev1 = _normalize_acp_tool_event(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc_1",
+                "toolName": "mcp_pawwake_search_memories",
+                "rawInput": {"query": "小猫咪"},
+                "status": "in_progress",
+            },
+            turn_id="t1",
+            fallback_seq=1,
+        )
+        self.assertEqual(ev1["call_id"], "tc_1")
+        self.assertEqual(ev1["name"], "search_memories")
+        self.assertEqual(ev1["status"], "executing")
+        self.assertIn("小猫咪", ev1["arguments"])
+
+        ev2 = _normalize_acp_tool_event(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc_1",
+                "toolName": "mcp_pawwake_search_memories",
+                "status": "completed",
+                "rawOutput": [{"type": "text", "text": "找到2条记忆"}],
+            },
+            turn_id="t1",
+            fallback_seq=2,
+        )
+        self.assertEqual(ev2["status"], "done")
+        self.assertIn("找到2条记忆", ev2["result"])
 
     async def test_hub_normal_chinese_and_cuplivo_ui_pass_through(self):
         hub = agy_bridge.AgyBoxHub()

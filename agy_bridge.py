@@ -609,6 +609,16 @@ class AgyBoxHub:
 
                 if etype == "tool_call":
                     saw_tool_call = True
+                    yield (
+                        "tool_call",
+                        {
+                            "call_id": str(event.get("call_id") or ""),
+                            "name": str(event.get("name") or ""),
+                            "arguments": str(event.get("arguments") or ""),
+                            "status": str(event.get("status") or "executing"),
+                            "result": str(event.get("result") or ""),
+                        },
+                    )
                     continue
 
                 if etype == "text":
