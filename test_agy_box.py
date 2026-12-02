@@ -90,6 +90,21 @@ class AuthAndMcpTokenTests(unittest.TestCase):
 
 class AgyBridgeTests(unittest.IsolatedAsyncioTestCase):
     def test_parse_model_spec_and_build_payload_separates_seed_and_prompt(self):
+        self.assertTrue(agy_bridge.is_agy_model("google/agy/gemini-4-carbon"))
+        self.assertTrue(agy_bridge.is_agy_model("anthropic/agy/claude-opus-5-5-high"))
+        self.assertFalse(agy_bridge.is_agy_model("google/gemini-4-carbon"))
+        self.assertEqual(
+            agy_bridge.parse_agy_model_spec("google/agy/gemini-4-carbon", "medium"),
+            ("gemini-4-carbon", "medium"),
+        )
+        self.assertEqual(
+            agy_bridge.parse_agy_model_spec("anthropic/agy/claude-opus-5-5-high", ""),
+            ("claude-opus-5-5", "high"),
+        )
+        self.assertEqual(
+            agy_bridge.parse_agy_model_spec("google/agy/default", "high"),
+            (None, "high"),
+        )
         self.assertEqual(agy_bridge.parse_agy_model_spec("agy/default", "medium"), (None, "medium"))
         self.assertEqual(
             agy_bridge.parse_agy_model_spec("agy/gemini-4-carbon-high", ""),

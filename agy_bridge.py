@@ -43,6 +43,7 @@ _PAWWAKE_DECLARED_TOOLS = [
     {"type": "function", "function": {"name": name}} for name in PAWWAKE_MCP_TOOLS
 ]
 _THINKING_LEVELS = {"low", "medium", "high", "xhigh"}
+_AGY_MODEL_PREFIX_RE = re.compile(r"^(?:[a-z0-9_-]+/)?agy/(.*)$", re.IGNORECASE)
 _DATA_URI_IMAGE_RE = re.compile(
     r"^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$",
     re.IGNORECASE,
@@ -53,24 +54,32 @@ class AgyPreStreamFallbackError(RuntimeError):
     """Raised when AGY fails before emitting visible content so Vertex can take over."""
 
 
+def _extract_agy_model_tail(model: str) -> str | None:
+    if not isinstance(model, str):
+        return None
+    match = _AGY_MODEL_PREFIX_RE.match(model.strip())
+    if not match:
+        return None
+    return match.group(1).strip()
+
+
 def is_agy_model(model: str) -> bool:
-    """Return True when the requested model selects the `agy/*` channel."""
-    return isinstance(model, str) and model.strip().lower().startswith(AGY_MODEL_PREFIX)
+    """Return True when the requested model selects the `agy/*` (or `<provider>/agy/*`) channel."""
+    return _extract_agy_model_tail(model) is not None
 
 
 def parse_agy_model_spec(
     raw_model: str, fallback_effort: str = ""
 ) -> tuple[str | None, str | None]:
-    """Parse `agy/<family>[-<level>]` into `(model_family, thought_level)`."""
+    """Parse `[<provider>/]agy/<family>[-<level>]` into `(model_family, thought_level)`."""
     effort = (fallback_effort or "").strip().lower()
     if effort == "minimal":
         effort = "low"
     if effort not in _THINKING_LEVELS:
         effort = ""
 
-    raw = (raw_model or "").strip()
-    if raw.lower().startswith(AGY_MODEL_PREFIX):
-        raw = raw[len(AGY_MODEL_PREFIX):].strip()
+    tail = _extract_agy_model_tail(raw_model)
+    raw = tail if tail is not None else (raw_model or "").strip()
 
     if not raw or raw.lower() == "default":
         return None, (effort or None)
