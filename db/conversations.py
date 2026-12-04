@@ -11,6 +11,12 @@ from db import search as db_search
 logger = logging.getLogger(__name__)
 
 
+SUPERSEDED_EVENT_RETENTION_DAYS = 30
+SUPERSEDED_EVENT_CLEANUP_BATCH_SIZE = 100
+SUPERSEDED_EVENT_CLEANUP_INITIAL_DELAY_SECONDS = 60
+SUPERSEDED_EVENT_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
+
+
 async def _park_session_cache_states(conn, session_ids: list):
     """寄存第一次整段删除前的缓存；后续删除不得覆盖最早快照。"""
     if not session_ids:
@@ -97,11 +103,17 @@ async def save_message(
     model: str = "",
     metadata: str = None,
     *,
+    event_id: str | None = None,
     message_type: str = "normal",
     proactive_meta: dict | str | None = None,
     skip_memory_extract: bool = False,
     memory_extracted: bool = False,
 ):
+    normalized_event_id = (
+        db_core.normalize_event_id(event_id)
+        if event_id is not None
+        else None
+    )
     tsv_text = (
         db_search.jieba_tokenize_for_tsv(content or "")
         if shared.CONVERSATION_RECALL_ENABLED
@@ -117,27 +129,67 @@ async def save_message(
     )
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """INSERT INTO conversations (
-                   session_id, role, content, model, metadata, content_tsv,
-                   message_type, proactive_meta, skip_memory_extract, memory_extracted
-               ) VALUES (
-                   $1, $2, $3, $4, $5,
-                   array_to_tsvector(string_to_array($6, ' ')),
-                   $7, $8::jsonb, $9, $10
-               )
-               RETURNING id""",
-            session_id,
-            role,
-            content,
-            model,
-            metadata,
-            tsv_text,
-            msg_type,
-            meta_json,
-            bool(skip_memory_extract),
-            bool(memory_extracted),
-        )
+        if normalized_event_id is not None:
+            row = await conn.fetchrow(
+                """INSERT INTO conversations (
+                       event_id, session_id, role, content, model, metadata, content_tsv,
+                       message_type, proactive_meta, skip_memory_extract, memory_extracted
+                   ) VALUES (
+                       $1, $2, $3, $4, $5, $6,
+                       array_to_tsvector(string_to_array($7, ' ')),
+                       $8, $9::jsonb, $10, $11
+                   )
+                   ON CONFLICT (event_id) DO NOTHING
+                   RETURNING id""",
+                normalized_event_id,
+                session_id,
+                role,
+                content,
+                model,
+                metadata,
+                tsv_text,
+                msg_type,
+                meta_json,
+                bool(skip_memory_extract),
+                bool(memory_extracted),
+            )
+            if row is None:
+                existing = await conn.fetchrow(
+                    """SELECT id, session_id, role, content, model, metadata
+                       FROM conversations WHERE event_id = $1""",
+                    normalized_event_id,
+                )
+                if not existing or any((
+                    existing["session_id"] != session_id,
+                    existing["role"] != role,
+                    existing["content"] != content,
+                    (existing["model"] or "") != (model or ""),
+                    existing["metadata"] != metadata,
+                )):
+                    raise ValueError(f"event_id {normalized_event_id!r} 已对应另一条消息")
+                row = existing
+        else:
+            row = await conn.fetchrow(
+                """INSERT INTO conversations (
+                       session_id, role, content, model, metadata, content_tsv,
+                       message_type, proactive_meta, skip_memory_extract, memory_extracted
+                   ) VALUES (
+                       $1, $2, $3, $4, $5,
+                       array_to_tsvector(string_to_array($6, ' ')),
+                       $7, $8::jsonb, $9, $10
+                   )
+                   RETURNING id""",
+                session_id,
+                role,
+                content,
+                model,
+                metadata,
+                tsv_text,
+                msg_type,
+                meta_json,
+                bool(skip_memory_extract),
+                bool(memory_extracted),
+            )
     message_id = row["id"] if row else None
     if (
         message_id is not None
@@ -163,54 +215,94 @@ async def get_last_user_content(session_id: str) -> str:
         return row['content'] if row else ""
 
 
-async def update_last_assistant_message(session_id: str, new_content: str, model: str = "", metadata: str = None):
-    """覆盖指定session最后一条常规assistant消息的content（用于re-roll去重，绝不误覆主动唤醒消息）"""
+async def get_last_user_event_id(session_id: str) -> str | None:
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("""
-            SELECT id, role, COALESCE(message_type, 'normal') AS message_type
-            FROM conversations
-            WHERE session_id = $1 AND deleted_at IS NULL
-            ORDER BY created_at DESC, id DESC
-            LIMIT 1
-        """, session_id)
-        if row and row["role"] == "assistant" and row["message_type"] == "normal":
+        return await conn.fetchval(
+            """SELECT event_id FROM conversations
+               WHERE session_id = $1 AND role = 'user' AND deleted_at IS NULL
+               ORDER BY created_at DESC, id DESC LIMIT 1""",
+            session_id,
+        )
+
+
+async def update_last_assistant_message(
+    session_id: str,
+    new_content: str,
+    model: str = "",
+    metadata: str = None,
+    event_id: str = None,
+):
+    """追加 re-roll 版本并隐藏旧回复（仅当最新消息是常规 assistant 回复时，绝不误覆主动唤醒消息）。"""
+    event_id = (
+        db_core.normalize_event_id(event_id)
+        if event_id is not None
+        else db_core.new_event_id()
+    )
+    pool = await db_core.get_pool()
+    replacement_id = None
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow("""
+                SELECT id, event_id, role, metadata, created_at,
+                       COALESCE(message_type, 'normal') AS message_type,
+                       proactive_meta,
+                       COALESCE(skip_memory_extract, FALSE) AS skip_memory_extract,
+                       COALESCE(memory_extracted, FALSE) AS memory_extracted
+                FROM conversations
+                WHERE session_id = $1 AND deleted_at IS NULL
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                FOR UPDATE
+            """, session_id)
+            if not row or row["role"] != "assistant" or row["message_type"] != "normal":
+                return None
             embedding_column = "embedding" if db_core.HAS_PGVECTOR else "embedding_json"
             tsv_text = (
                 db_search.jieba_tokenize_for_tsv(new_content or "")
                 if shared.CONVERSATION_RECALL_ENABLED
                 else None
             )
-            if metadata is not None:
-                await conn.execute(
-                    f"""UPDATE conversations
-                       SET content = $1,
-                           model = $2,
-                           content_tsv = array_to_tsvector(string_to_array($3, ' ')),
-                           metadata = $4,
-                           {embedding_column} = NULL
-                       WHERE id = $5 AND deleted_at IS NULL""",
-                    new_content, model, tsv_text, metadata, row['id']
-                )
-            else:
-                await conn.execute(
-                    f"""UPDATE conversations
-                       SET content = $1,
-                           model = $2,
-                           content_tsv = array_to_tsvector(string_to_array($3, ' ')),
-                           {embedding_column} = NULL
-                       WHERE id = $4 AND deleted_at IS NULL""",
-                    new_content, model, tsv_text, row['id']
-                )
-            if (
-                shared.CONVERSATION_RECALL_ENABLED
-                and shared.EMBEDDING_API_KEY
-                and new_content
-                and new_content.strip()
-            ):
-                db_search.kick_embedding_backfill()
-            return int(row["id"])
-        return None
+            meta_to_write = metadata if metadata is not None else row["metadata"]
+            replacement = await conn.fetchrow(
+                f"""INSERT INTO conversations (
+                       event_id, session_id, role, content, model, metadata, created_at,
+                       content_tsv, supersedes_event_id, {embedding_column},
+                       message_type, proactive_meta, skip_memory_extract, memory_extracted
+                   ) VALUES (
+                       $1, $2, 'assistant', $3, $4, $5, $6,
+                       array_to_tsvector(string_to_array($7, ' ')), $8, NULL,
+                       $9, $10, $11, $12
+                   )
+                   RETURNING id""",
+                event_id,
+                session_id,
+                new_content,
+                model,
+                meta_to_write,
+                row["created_at"],
+                tsv_text,
+                row["event_id"],
+                row["message_type"],
+                row["proactive_meta"],
+                row["skip_memory_extract"],
+                row["memory_extracted"],
+            )
+            await conn.execute(
+                """UPDATE conversations
+                   SET deleted_at = NOW(), deletion_scope = 'superseded'
+                   WHERE id = $1""",
+                row["id"],
+            )
+            replacement_id = int(replacement["id"])
+    if (
+        shared.CONVERSATION_RECALL_ENABLED
+        and shared.EMBEDDING_API_KEY
+        and new_content
+        and new_content.strip()
+    ):
+        db_search.kick_embedding_backfill()
+    return replacement_id
 
 
 async def search_conversations(query: str, limit: int = 20, offset: int = 0):
@@ -284,7 +376,7 @@ async def search_conversations(query: str, limit: int = 20, offset: int = 0):
 
 
 async def update_message_content(message_id: int, new_content: str):
-    """更新单条对话消息的内容"""
+    """追加消息编辑版本并隐藏旧版本。"""
     tsv_text = (
         db_search.jieba_tokenize_for_tsv(new_content or "")
         if shared.CONVERSATION_RECALL_ENABLED
@@ -294,12 +386,23 @@ async def update_message_content(message_id: int, new_content: str):
     async with pool.acquire() as conn:
         embedding_column = "embedding" if db_core.HAS_PGVECTOR else "embedding_json"
         result = await conn.execute(
-            f"""UPDATE conversations
-               SET content = $1,
-                   content_tsv = array_to_tsvector(string_to_array($2, ' ')),
-                   {embedding_column} = NULL
-               WHERE id = $3 AND deleted_at IS NULL""",
-            new_content, tsv_text, message_id,
+            f"""WITH old AS (
+                   UPDATE conversations
+                   SET deleted_at = NOW(), deletion_scope = 'superseded'
+                   WHERE id = $4 AND deleted_at IS NULL
+                   RETURNING event_id, session_id, role, model, metadata, created_at,
+                             message_type, proactive_meta, skip_memory_extract, memory_extracted
+               )
+               INSERT INTO conversations (
+                   event_id, session_id, role, content, model, metadata, created_at,
+                   content_tsv, supersedes_event_id, {embedding_column},
+                   message_type, proactive_meta, skip_memory_extract, memory_extracted
+               )
+               SELECT $3, session_id, role, $1, model, metadata, created_at,
+                      array_to_tsvector(string_to_array($2, ' ')), event_id, NULL,
+                      message_type, proactive_meta, skip_memory_extract, memory_extracted
+               FROM old""",
+            new_content, tsv_text, db_core.new_event_id(), message_id,
         )
     updated = int(result.split()[-1]) if result else 0
     if (
@@ -335,6 +438,7 @@ async def restore_single_message(message_id: int):
             session_id = await conn.fetchval(
                 """UPDATE conversations SET deleted_at = NULL, deletion_scope = NULL
                    WHERE id = $1 AND deleted_at IS NOT NULL
+                     AND deletion_scope IS DISTINCT FROM 'superseded'
                    RETURNING session_id""",
                 message_id,
             )
@@ -343,30 +447,114 @@ async def restore_single_message(message_id: int):
             return int(bool(session_id))
 
 
+async def _permanently_delete_archived_chains(
+    conn,
+    *,
+    message_id: int = None,
+    session_ids: list = None,
+):
+    return await conn.fetch(
+        """WITH RECURSIVE chain AS (
+               SELECT event_id, supersedes_event_id, session_id
+               FROM conversations
+               WHERE deleted_at IS NOT NULL
+                 AND deletion_scope IS DISTINCT FROM 'superseded'
+                 AND (($1::integer IS NOT NULL AND id = $1)
+                      OR ($1::integer IS NULL AND session_id = ANY($2::text[])))
+               UNION
+               SELECT candidate.event_id, candidate.supersedes_event_id,
+                      candidate.session_id
+               FROM conversations AS candidate
+               JOIN chain ON candidate.session_id = chain.session_id
+                 AND (candidate.event_id = chain.supersedes_event_id
+                      OR candidate.supersedes_event_id = chain.event_id)
+           )
+           DELETE FROM conversations AS message
+           USING chain
+           WHERE message.event_id = chain.event_id
+           RETURNING message.session_id, message.deletion_scope""",
+        message_id,
+        session_ids or [],
+    )
+
+
 async def permanently_delete_single_message(message_id: int):
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            row = await conn.fetchrow(
-                """DELETE FROM conversations
-                   WHERE id = $1 AND deleted_at IS NOT NULL
-                   RETURNING session_id, deletion_scope""",
-                message_id,
+            rows = await _permanently_delete_archived_chains(
+                conn,
+                message_id=message_id,
             )
-            if row:
-                session_id = row['session_id']
-                if row['deletion_scope'] == 'conversation':
-                    await _invalidate_deleted_cache_states(conn, [session_id])
+            if rows:
+                session_ids = sorted({row['session_id'] for row in rows})
+                if any(row['deletion_scope'] == 'conversation' for row in rows):
+                    await _invalidate_deleted_cache_states(conn, session_ids)
                 await conn.execute(
                     """DELETE FROM session_cache_state scs
-                       WHERE scs.session_id = $1
+                       WHERE scs.session_id = ANY($1::text[])
                          AND NOT EXISTS (
                              SELECT 1 FROM conversations c
                              WHERE c.session_id = scs.session_id
                          )""",
-                    session_id,
+                    session_ids,
                 )
-            return int(bool(row))
+            return int(bool(rows))
+
+
+async def cleanup_unreferenced_superseded_events(
+    days: int = SUPERSEDED_EVENT_RETENTION_DAYS,
+):
+    cutoff = datetime.now(dt_timezone.utc) - timedelta(days=days)
+    deleted = 0
+    pool = await db_core.get_pool()
+    while True:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("LOCK TABLE memories IN SHARE MODE")
+                rows = await conn.fetch(
+                    """SELECT message.id
+                       FROM conversations AS message
+                       WHERE message.deletion_scope = 'superseded'
+                         AND message.deleted_at < $1
+                         AND NOT EXISTS (
+                             SELECT 1 FROM memories AS memory
+                             WHERE message.event_id = ANY(
+                                 COALESCE(memory.source_event_ids, '{}'::text[])
+                             )
+                         )
+                       ORDER BY message.deleted_at DESC, message.id DESC
+                       LIMIT $2
+                       FOR UPDATE SKIP LOCKED""",
+                    cutoff,
+                    SUPERSEDED_EVENT_CLEANUP_BATCH_SIZE,
+                )
+                if not rows:
+                    return deleted
+                for row in rows:
+                    candidate = await conn.fetchrow(
+                        """SELECT event_id, supersedes_event_id, session_id
+                           FROM conversations
+                           WHERE id = $1 AND deletion_scope = 'superseded'
+                           FOR UPDATE""",
+                        row["id"],
+                    )
+                    if not candidate:
+                        continue
+                    await conn.execute(
+                        """UPDATE conversations
+                           SET supersedes_event_id = $1
+                           WHERE session_id = $2 AND supersedes_event_id = $3""",
+                        candidate["supersedes_event_id"],
+                        candidate["session_id"],
+                        candidate["event_id"],
+                    )
+                    result = await conn.execute(
+                        """DELETE FROM conversations
+                           WHERE id = $1 AND deletion_scope = 'superseded'""",
+                        row["id"],
+                    )
+                    deleted += int(result.split()[-1]) if result else 0
 
 
 # ============================================================
@@ -378,7 +566,7 @@ async def get_conversation_messages(session_id: str, limit: int = 100):
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT id, role, content, metadata, created_at,
+            SELECT id, event_id, role, content, metadata, created_at,
                    COALESCE(message_type, 'normal') AS message_type,
                    proactive_meta,
                    COALESCE(skip_memory_extract, FALSE) AS skip_memory_extract,
@@ -440,7 +628,7 @@ async def get_partition_conversation_messages(session_id: str, a_start_round: in
             # 若 a_start_round 超出当前实际轮数（如历史被删除或状态异常），安全回退全量
             if not start_row:
                 rows = await conn.fetch("""
-                    SELECT id, role, content, metadata, created_at,
+                    SELECT id, event_id, role, content, metadata, created_at,
                            COALESCE(message_type, 'normal') AS message_type,
                            proactive_meta,
                            COALESCE(skip_memory_extract, FALSE) AS skip_memory_extract,
@@ -468,7 +656,7 @@ async def get_partition_conversation_messages(session_id: str, a_start_round: in
 
             # 步骤 C：仅拉取第 a_start_round 轮及之后的消息（Zone A + Zone B）
             active_sql = """
-                SELECT id, role, content, metadata, created_at,
+                SELECT id, event_id, role, content, metadata, created_at,
                        COALESCE(message_type, 'normal') AS message_type,
                        proactive_meta,
                        COALESCE(skip_memory_extract, FALSE) AS skip_memory_extract,
@@ -733,7 +921,10 @@ async def save_token_usage(session_id: str, model: str, prompt_tokens: int, comp
 
 async def get_conversations_paginated(page: int = 1, per_page: int = 20, deleted: bool = False):
     offset = (page - 1) * per_page
-    state_filter = "deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL"
+    state_filter = (
+        "deleted_at IS NOT NULL AND deletion_scope IS DISTINCT FROM 'superseded'"
+        if deleted else "deleted_at IS NULL"
+    )
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         total_row = await conn.fetchrow(
@@ -849,11 +1040,11 @@ async def permanently_delete_conversation(session_id: str):
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            result = await conn.execute(
-                "DELETE FROM conversations WHERE session_id = $1 AND deleted_at IS NOT NULL",
-                session_id,
+            rows = await _permanently_delete_archived_chains(
+                conn,
+                session_ids=[session_id],
             )
-            deleted = int(result.split()[-1]) if result else 0
+            deleted = len(rows)
             if deleted:
                 await _invalidate_deleted_cache_states(conn, [session_id])
                 await conn.execute(
@@ -872,11 +1063,9 @@ async def batch_permanently_delete_conversations(session_ids: list):
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            rows = await conn.fetch(
-                """DELETE FROM conversations
-                   WHERE session_id = ANY($1) AND deleted_at IS NOT NULL
-                   RETURNING session_id""",
-                session_ids,
+            rows = await _permanently_delete_archived_chains(
+                conn,
+                session_ids=session_ids,
             )
             deleted_ids = sorted({row['session_id'] for row in rows})
             if deleted_ids:
@@ -1098,18 +1287,24 @@ async def export_all_conversations():
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT session_id, role, content, model, created_at
+            SELECT event_id, supersedes_event_id, session_id, role, content,
+                   model, metadata, created_at, deleted_at, deletion_scope
             FROM conversations
-            WHERE deleted_at IS NULL
+            WHERE deleted_at IS NULL OR deletion_scope = 'superseded'
             ORDER BY session_id, created_at
         """)
         return [
             {
+                'event_id': r['event_id'],
+                'supersedes_event_id': r['supersedes_event_id'],
                 'session_id': r['session_id'],
                 'role': r['role'],
                 'content': r['content'],
                 'model': r['model'] or '',
+                'metadata': r['metadata'],
                 'created_at': r['created_at'].isoformat() if r['created_at'] else None,
+                'deleted_at': r['deleted_at'].isoformat() if r['deleted_at'] else None,
+                'deletion_scope': r['deletion_scope'],
             }
             for r in rows
         ]
@@ -1119,15 +1314,15 @@ async def import_conversations(records: list):
     """
     导入对话记录（自动去重）
 
-    records: [{ session_id, role, content, model?, created_at? }, ...]
-    按 session_id + role + created_at 三元组去重，已存在的跳过。
+    records: [{ event_id?, session_id, role, content, model?, created_at? }, ...]
+    有 event_id 时按稳定事件号去重；旧备份仍按 session_id + role + created_at 去重。
     返回 (导入数量, 跳过数量)
     """
     if not records:
         return 0, 0
 
     pool = await db_core.get_pool()
-    async with pool.acquire() as conn:
+    async with pool.acquire() as conn, conn.transaction():
         imported = 0
         skipped = 0
         changed_sessions = set()
@@ -1140,7 +1335,24 @@ async def import_conversations(records: list):
                 continue
 
             model = r.get('model', '')
+            metadata = r.get('metadata')
+            event_id = r.get('event_id')
+            if event_id is not None:
+                event_id = db_core.normalize_event_id(event_id)
+            else:
+                event_id = db_core.new_event_id()
+            supersedes_event_id = r.get('supersedes_event_id')
+            if supersedes_event_id is not None:
+                supersedes_event_id = db_core.normalize_event_id(
+                    supersedes_event_id,
+                    "supersedes_event_id",
+                )
             created_at = r.get('created_at')
+            deleted_at = r.get('deleted_at')
+            deletion_scope = r.get('deletion_scope')
+            if deletion_scope not in (None, 'superseded'):
+                deleted_at = None
+                deletion_scope = None
             tsv_text = (
                 db_search.jieba_tokenize_for_tsv(content)
                 if shared.CONVERSATION_RECALL_ENABLED
@@ -1153,12 +1365,22 @@ async def import_conversations(records: list):
                     created_at = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
                 except:
                     created_at = None
+            if deleted_at and isinstance(deleted_at, str):
+                try:
+                    deleted_at = datetime.fromisoformat(deleted_at.replace('Z', '+00:00'))
+                except (TypeError, ValueError):
+                    deleted_at = None
+            if deletion_scope == 'superseded' and deleted_at is None:
+                deleted_at = datetime.now(dt_timezone.utc)
 
-            # 去重检查
-            if created_at:
+            supplied_event_id = r.get('event_id') is not None
+
+            # 旧备份没有 event_id，只能继续按原时间去重。
+            if created_at and not supplied_event_id:
                 existing = await conn.fetchrow("""
                     SELECT id, deleted_at FROM conversations
                     WHERE session_id = $1 AND role = $2 AND created_at = $3
+                      AND deletion_scope IS DISTINCT FROM 'superseded'
                     LIMIT 1
                 """, session_id, role, created_at)
 
@@ -1176,23 +1398,35 @@ async def import_conversations(records: list):
                         skipped += 1
                     continue
 
-                await conn.execute("""
-                    INSERT INTO conversations (
-                        session_id, role, content, model, created_at, content_tsv
-                    ) VALUES (
-                        $1, $2, $3, $4, $5,
-                        array_to_tsvector(string_to_array($6, ' '))
-                    )
-                """, session_id, role, content, model, created_at, tsv_text)
-            else:
-                await conn.execute("""
-                    INSERT INTO conversations (
-                        session_id, role, content, model, content_tsv
-                    ) VALUES (
-                        $1, $2, $3, $4,
-                        array_to_tsvector(string_to_array($5, ' '))
-                    )
-                """, session_id, role, content, model, tsv_text)
+            inserted_id = await conn.fetchval("""
+                INSERT INTO conversations (
+                    event_id, supersedes_event_id, session_id, role, content, model,
+                    metadata, created_at, deleted_at, deletion_scope, content_tsv
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, COALESCE($8, NOW()), $9, $10,
+                    array_to_tsvector(string_to_array($11, ' '))
+                )
+                ON CONFLICT (event_id) DO NOTHING
+                RETURNING id
+            """, event_id, supersedes_event_id, session_id, role, content, model,
+                metadata, created_at, deleted_at, deletion_scope, tsv_text)
+
+            if inserted_id is None:
+                existing = await conn.fetchrow(
+                    """SELECT session_id, role, content, model, metadata
+                       FROM conversations WHERE event_id = $1""",
+                    event_id,
+                )
+                if not existing or any((
+                    existing['session_id'] != session_id,
+                    existing['role'] != role,
+                    existing['content'] != content,
+                    (existing['model'] or '') != (model or ''),
+                    existing['metadata'] != metadata,
+                )):
+                    raise ValueError(f"event_id {event_id!r} 在备份中对应不同消息")
+                skipped += 1
+                continue
 
             imported += 1
             changed_sessions.add(session_id)
@@ -1800,7 +2034,7 @@ async def get_pending_proactive_for_extraction(session_id: str, limit: int = 10)
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT id, role, content, created_at
+            """SELECT id, event_id, role, content, created_at
                FROM conversations
                WHERE session_id = $1
                  AND deleted_at IS NULL

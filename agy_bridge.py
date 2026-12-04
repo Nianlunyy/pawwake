@@ -11,6 +11,7 @@ import uuid
 from typing import Any, AsyncIterator
 
 import partition_engine
+import shared
 import thought_guard
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ PAWWAKE_MCP_TOOLS: tuple[str, ...] = (
     "browse_xiaohongshu",
     "get_xiaohongshu_user_notes",
     "deliver_to_frontend",
-)
+) + (("read_memory_source",) if shared.READ_MEMORY_SOURCE_ENABLED else ())
 
 _PAWWAKE_DECLARED_TOOLS = [
     {"type": "function", "function": {"name": name}} for name in PAWWAKE_MCP_TOOLS

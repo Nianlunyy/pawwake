@@ -205,6 +205,9 @@ MEMORY_VECTOR_ENABLED = os.getenv("MEMORY_VECTOR_ENABLED", "false").lower() == "
 CONVERSATION_RECALL_ENABLED = DATABASE_ENABLED and os.getenv(
     "CONVERSATION_RECALL_ENABLED", "false"
 ).lower() == "true"
+READ_MEMORY_SOURCE_ENABLED = MEMORY_ENABLED and os.getenv(
+    "READ_MEMORY_SOURCE_ENABLED", "false"
+).lower() in ("1", "true", "yes")
 CONVERSATION_MIN_SCORE_THRESHOLD = float(
     os.getenv("CONVERSATION_MIN_SCORE_THRESHOLD", "0.7")
 )

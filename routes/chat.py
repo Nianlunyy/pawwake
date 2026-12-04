@@ -271,7 +271,7 @@ async def health_check():
 
     return {
         "status": "running",
-        "gateway": "Pawwake v4.2.1",
+        "gateway": "Pawwake v4.3.0",
         "system_prompt_loaded": len(resolved_system_prompt) > 0,
         "system_prompt_length": len(resolved_system_prompt),
         "database_enabled": shared.DATABASE_ENABLED,
@@ -835,7 +835,11 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                     msg['skip_memory_extract'] = True
                 db_msgs.append(msg)
                 recall_history.append({**msg, "id": m.get("id")})
-                db_extraction_msgs.append({**msg, "_source_message_id": m.get("id")})
+                db_extraction_msgs.append({
+                    **msg,
+                    "_source_message_id": m.get("id"),
+                    "_source_event_id": m.get("event_id"),
+                })
             db_history_count = len(db_msgs)
         except Exception as e:
             print(f"❌ 分区缓存不可用：读取对话历史失败: {e}")

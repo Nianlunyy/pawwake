@@ -178,6 +178,7 @@ class InteractiveUiP0AsyncTests(unittest.IsolatedAsyncioTestCase):
              patch.object(memory_pipeline.shared, "MEMORY_EXTRACT_INTERVAL", 1), \
              patch.object(memory_pipeline.memory_extractor, "MEMORY_MODEL", "test-model"), \
              patch.object(memory_pipeline.db_conversations, "get_last_user_content", new=AsyncMock(return_value=same_click)), \
+             patch.object(memory_pipeline.db_conversations, "get_last_user_event_id", new=AsyncMock(return_value="evt-u1")), \
              patch.object(memory_pipeline.db_conversations, "update_last_assistant_message", new=AsyncMock(return_value=202)) as mock_reroll_update, \
              patch.object(memory_pipeline.db_conversations, "save_message", new=AsyncMock()) as mock_save, \
              patch.object(memory_pipeline.db_memories, "get_extraction_candidates", new=AsyncMock(return_value=[])), \
@@ -190,7 +191,9 @@ class InteractiveUiP0AsyncTests(unittest.IsolatedAsyncioTestCase):
                 context_messages=None,
             )
 
-        mock_reroll_update.assert_awaited_once_with("s1", "新回复", "test-model")
+        mock_reroll_update.assert_awaited_once()
+        self.assertEqual(mock_reroll_update.await_args.args, ("s1", "新回复", "test-model"))
+        self.assertIsInstance(mock_reroll_update.await_args.kwargs.get("event_id"), str)
         mock_save.assert_not_awaited()
         mock_extract.assert_awaited_once()
 

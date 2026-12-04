@@ -912,6 +912,8 @@ async def process_memories_background(
     try:
         user_source_id = None
         assistant_source_id = None
+        user_source_event_id = None
+        assistant_source_event_id = None
 
         # 二/三阶段隐式标签协议：正常对话结尾若出现 <next_wake ... /> 或 <topic>...</topic>，落库和记忆提取前干净剥离
         parsed_wake_alarm = None
@@ -921,13 +923,29 @@ async def process_memories_background(
             assistant_msg, _ = _hb_service.parse_and_strip_topic(assistant_msg)
         effective_wake_alarm = wake_alarm_spec or parsed_wake_alarm
 
-        def mark_latest_context_source(role, source_id):
-            if not isinstance(source_id, int) or isinstance(source_id, bool):
-                return
+        def context_event_id(role):
             for message in reversed(context_messages or []):
-                if message.get("role") == role and "_source_message_id" not in message:
+                if message.get("role") != role:
+                    continue
+                value = message.get("_source_event_id") or message.get("event_id")
+                if isinstance(value, str) and value.strip():
+                    return db_core.normalize_event_id(value)
+                return None
+            return None
+
+        def mark_latest_context_source(role, source_id, source_event_id):
+            for message in reversed(context_messages or []):
+                if message.get("role") != role:
+                    continue
+                if (
+                    isinstance(source_id, int)
+                    and not isinstance(source_id, bool)
+                    and "_source_message_id" not in message
+                ):
                     message["_source_message_id"] = source_id
-                    return
+                if source_event_id and "_source_event_id" not in message:
+                    message["_source_event_id"] = source_event_id
+                return
 
         # Debug: 打印存储分支判断依据
         print(f"💾 process_memories_background: user_msg={bool(user_msg)}, tool_messages={len(tool_messages) if tool_messages else 0}, "
@@ -958,20 +976,38 @@ async def process_memories_background(
                 if tm.get("name"):
                     meta_dict["name"] = tm["name"]
                 meta = json.dumps(meta_dict) if meta_dict else None
-                await db_conversations.save_message(session_id, "tool", tm.get("content", ""), model, metadata=meta)
+                tool_event_id = tm.get("event_id") or db_core.new_event_id()
+                await db_conversations.save_message(
+                    session_id,
+                    "tool",
+                    tm.get("content", ""),
+                    model,
+                    metadata=meta,
+                    event_id=tool_event_id,
+                )
 
             if assistant_msg or assistant_tool_calls:
+                assistant_source_event_id = db_core.new_event_id()
                 assistant_source_id = await db_conversations.save_message(
-                    session_id, "assistant", assistant_msg or "", model, metadata=assistant_meta
+                    session_id, "assistant", assistant_msg or "", model,
+                    metadata=assistant_meta,
+                    event_id=assistant_source_event_id,
                 )
                 print(f"🔧 存储: {len(tool_messages)}条tool + 1条assistant" + (" (含tool_calls)" if assistant_tool_calls else "") + (" (含reasoning)" if assistant_reasoning else ""))
         else:
             # 普通对话或首次工具调用
             if assistant_tool_calls:
                 # 首次工具调用：assistant回复包含tool_calls，存user + assistant(tool_calls)
-                user_source_id = await db_conversations.save_message(session_id, "user", user_msg, model)
+                user_source_event_id = context_event_id("user") or db_core.new_event_id()
+                assistant_source_event_id = db_core.new_event_id()
+                user_source_id = await db_conversations.save_message(
+                    session_id, "user", user_msg, model,
+                    event_id=user_source_event_id,
+                )
                 assistant_source_id = await db_conversations.save_message(
-                    session_id, "assistant", assistant_msg or "", model, metadata=assistant_meta
+                    session_id, "assistant", assistant_msg or "", model,
+                    metadata=assistant_meta,
+                    event_id=assistant_source_event_id,
                 )
                 print(f"🔧 存储: user + assistant (含{len(assistant_tool_calls)}个tool_calls)" + (" (含reasoning)" if assistant_reasoning else ""))
             else:
@@ -988,28 +1024,47 @@ async def process_memories_background(
                         ),
                         None,
                     )
+                    user_source_event_id = (
+                        context_event_id("user")
+                        or await db_conversations.get_last_user_event_id(session_id)
+                    )
+                    assistant_source_event_id = db_core.new_event_id()
                     reroll_kwargs = {"metadata": assistant_meta} if assistant_meta is not None else {}
                     assistant_source_id = await db_conversations.update_last_assistant_message(
-                        session_id, assistant_msg, model, **reroll_kwargs
+                        session_id,
+                        assistant_msg,
+                        model,
+                        event_id=assistant_source_event_id,
+                        **reroll_kwargs,
                     )
                     if assistant_source_id:
-                        print(f"🔄 检测到re-roll，已覆盖最后一条assistant回复")
+                        print("🔄 检测到re-roll，已追加assistant新版本")
                     else:
+                        user_source_event_id = db_core.new_event_id()
+                        assistant_source_event_id = db_core.new_event_id()
                         user_source_id = await db_conversations.save_message(
-                            session_id, "user", user_msg, model
+                            session_id, "user", user_msg, model,
+                            event_id=user_source_event_id,
                         )
                         assistant_source_id = await db_conversations.save_message(
-                            session_id, "assistant", assistant_msg, model, metadata=assistant_meta
+                            session_id, "assistant", assistant_msg, model,
+                            metadata=assistant_meta,
+                            event_id=assistant_source_event_id,
                         )
                 else:
+                    user_source_event_id = context_event_id("user") or db_core.new_event_id()
+                    assistant_source_event_id = db_core.new_event_id()
                     user_source_id = await db_conversations.save_message(
-                        session_id, "user", user_msg, model
+                        session_id, "user", user_msg, model,
+                        event_id=user_source_event_id,
                     )
                     assistant_source_id = await db_conversations.save_message(
-                        session_id, "assistant", assistant_msg, model, metadata=assistant_meta
+                        session_id, "assistant", assistant_msg, model,
+                        metadata=assistant_meta,
+                        event_id=assistant_source_event_id,
                     )
 
-        mark_latest_context_source("user", user_source_id)
+        mark_latest_context_source("user", user_source_id, user_source_event_id)
 
         if effective_wake_alarm and not skip_conversation_log and shared.DATABASE_ENABLED:
             try:
@@ -1100,6 +1155,7 @@ async def process_memories_background(
                     shared.MEMORY_EXTRACT_INTERVAL,
                     assistant_source_id=assistant_source_id,
                     pending_proactive_messages=pending_proactive_messages,
+                    assistant_source_event_id=assistant_source_event_id,
                 )
             )
             print(
@@ -1112,11 +1168,13 @@ async def process_memories_background(
                     "role": "user",
                     "content": user_msg,
                     "_source_message_id": user_source_id,
+                    "_source_event_id": user_source_event_id,
                 },
                 {
                     "role": "assistant",
                     "content": assistant_msg,
                     "_source_message_id": assistant_source_id,
+                    "_source_event_id": assistant_source_event_id,
                 },
             ]
 
@@ -1185,7 +1243,7 @@ async def process_memories_background(
 
         superseded_count = 0
         for mem in filtered_memories:
-            result = await db_memories.save_extracted_memory(
+            save_kwargs = dict(
                 content=mem["content"],
                 importance=mem["importance"],
                 source_session=session_id,
@@ -1201,6 +1259,12 @@ async def process_memories_background(
                 valid_as_of=mem.get("valid_as_of"),
                 valid_until=mem.get("valid_until"),
             )
+            if "source_event_ids" in mem or "source_refs_complete" in mem:
+                save_kwargs.update(
+                    source_event_ids=mem.get("source_event_ids"),
+                    source_refs_complete=mem.get("source_refs_complete", False),
+                )
+            result = await db_memories.save_extracted_memory(**save_kwargs)
             if result["action"] == "supersede":
                 superseded_count += 1
 

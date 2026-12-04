@@ -323,6 +323,21 @@ def apply_mmr_diversity_dedup(
     return kept, filtered_ids
 
 
+def normalize_source_event_ids(values) -> list[str] | None:
+    if values is None:
+        return None
+    if not isinstance(values, list):
+        raise ValueError("source_event_ids 必须是字符串数组或 null")
+    normalized = []
+    seen = set()
+    for value in values:
+        event_id = db_core.normalize_event_id(value, "source_event_ids 中的值")
+        if event_id not in seen:
+            normalized.append(event_id)
+            seen.add(event_id)
+    return normalized or None
+
+
 async def _check_pinned_budget(
     conn,
     memory_id: int,
@@ -365,20 +380,37 @@ async def _check_pinned_budget(
 async def save_memory(content: str, importance: int = 5, source_session: str = "",
                       created_at: datetime = None, title: str = None,
                       layer: int = 1, event_date=None, external_id: str = None,
-                      authored_by: str = None, is_protected: bool = False):
+                      authored_by: str = None, is_protected: bool = False,
+                      source_event_ids=None, source_refs_complete: bool = False):
     """created_at 传入时保留原时间（备份恢复用），否则落库默认 NOW()"""
+    source_event_ids = normalize_source_event_ids(source_event_ids)
+    source_refs_complete = bool(source_event_ids and source_refs_complete)
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "INSERT INTO memories "
-            "(content, importance, source_session, created_at, title, layer, "
-            "event_date, external_id, authored_by, is_protected, is_active) "
-            "VALUES ($1, $2, $3, COALESCE($4, NOW()), $5, $6, $7, $8, $9, $10, TRUE) "
-            "ON CONFLICT (external_id) WHERE external_id IS NOT NULL "
-            "DO NOTHING RETURNING id",
-            content, importance, source_session, created_at, title, layer,
-            event_date, external_id, authored_by, bool(is_protected),
-        )
+        if source_event_ids is None:
+            row = await conn.fetchrow(
+                "INSERT INTO memories "
+                "(content, importance, source_session, created_at, title, layer, "
+                "event_date, external_id, authored_by, is_protected, is_active) "
+                "VALUES ($1, $2, $3, COALESCE($4, NOW()), $5, $6, $7, $8, $9, $10, TRUE) "
+                "ON CONFLICT (external_id) WHERE external_id IS NOT NULL "
+                "DO NOTHING RETURNING id",
+                content, importance, source_session, created_at, title, layer,
+                event_date, external_id, authored_by, bool(is_protected),
+            )
+        else:
+            row = await conn.fetchrow(
+                "INSERT INTO memories "
+                "(content, importance, source_session, created_at, title, layer, "
+                "event_date, external_id, authored_by, is_protected, is_active, "
+                "source_event_ids, source_refs_complete) "
+                "VALUES ($1, $2, $3, COALESCE($4, NOW()), $5, $6, $7, $8, $9, $10, TRUE, $11, $12) "
+                "ON CONFLICT (external_id) WHERE external_id IS NOT NULL "
+                "DO NOTHING RETURNING id",
+                content, importance, source_session, created_at, title, layer,
+                event_date, external_id, authored_by, bool(is_protected),
+                source_event_ids, source_refs_complete,
+            )
 
         # MEMORY_VECTOR_ENABLED 时自动计算 embedding
         if shared.MEMORY_VECTOR_ENABLED and row:
@@ -396,6 +428,8 @@ async def save_extracted_memory(
     importance: int,
     source_session: str,
     source_message_ids=None,
+    source_event_ids=None,
+    source_refs_complete: bool = False,
     supersede_id=None,
     candidate_ids=None,
     remind_at=None,
@@ -410,6 +444,8 @@ async def save_extracted_memory(
     2. 若新记忆带合法 fact_key，自动将同 fact_key 下更早的普通碎片（layer=1 且非 pinned）标为历史并补齐 valid_until；
     3. 事件、核心与常驻记忆永不在此静默归档，保障高价值记忆安全。
     """
+    source_event_ids = normalize_source_event_ids(source_event_ids)
+    source_refs_complete = bool(source_event_ids and source_refs_complete)
     allowed_ids = {
         memory_id for memory_id in (candidate_ids or [])
         if isinstance(memory_id, int) and not isinstance(memory_id, bool)
@@ -429,23 +465,47 @@ async def save_extracted_memory(
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            row = await conn.fetchrow(
-                """
-                INSERT INTO memories
-                    (content, importance, source_session, layer, is_active, remind_at,
-                     source_message_ids, source_content_intact, fact_key, valid_as_of, valid_until)
-                VALUES ($1, $2, $3, 1, TRUE, $4, $5, $5::integer[] IS NOT NULL, $6, $7, $8)
-                RETURNING id
-                """,
-                content,
-                importance,
-                source_session,
-                remind_at,
-                source_message_ids,
-                norm_fact_key,
-                parsed_valid_as_of,
-                parsed_valid_until,
-            )
+            if source_event_ids is None:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO memories
+                        (content, importance, source_session, layer, is_active, remind_at,
+                         source_message_ids, source_content_intact, fact_key, valid_as_of, valid_until)
+                    VALUES ($1, $2, $3, 1, TRUE, $4, $5, $5::integer[] IS NOT NULL, $6, $7, $8)
+                    RETURNING id
+                    """,
+                    content,
+                    importance,
+                    source_session,
+                    remind_at,
+                    source_message_ids,
+                    norm_fact_key,
+                    parsed_valid_as_of,
+                    parsed_valid_until,
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO memories
+                        (content, importance, source_session, layer, is_active, remind_at,
+                         source_message_ids, source_content_intact,
+                         source_event_ids, source_refs_complete,
+                         fact_key, valid_as_of, valid_until)
+                    VALUES ($1, $2, $3, 1, TRUE, $4, $5, $6, $7, $8, $9, $10, $11)
+                    RETURNING id
+                    """,
+                    content,
+                    importance,
+                    source_session,
+                    remind_at,
+                    source_message_ids,
+                    bool(source_message_ids or source_event_ids),
+                    source_event_ids,
+                    source_refs_complete,
+                    norm_fact_key,
+                    parsed_valid_as_of,
+                    parsed_valid_until,
+                )
             new_id = int(row["id"])
             retired_id = None
             retired_fact_key_ids = []
@@ -556,7 +616,8 @@ async def get_memory_by_external_id(external_id: str):
         row = await conn.fetchrow(
             """
             SELECT id, content, importance, title, layer, event_date,
-                   source_session, external_id, is_active, is_pinned, created_at
+                   source_session, external_id, is_active, is_pinned, created_at,
+                   source_event_ids, source_refs_complete
             FROM memories
             WHERE external_id = $1
             """,
@@ -574,6 +635,7 @@ async def get_memory_by_id(memory_id: int):
                    source_session, external_id, is_active, is_pinned,
                    fact_key, valid_as_of, valid_until,
                    authored_by, is_protected, recall_days_count, last_recall_date,
+                   source_event_ids, source_refs_complete,
                    created_at
             FROM memories
             WHERE id = $1
@@ -601,6 +663,7 @@ async def get_memories_by_ids(memory_ids: list[int]) -> list[dict]:
                    source_session, external_id, is_active, is_pinned,
                    fact_key, valid_as_of, valid_until,
                    authored_by, is_protected, recall_days_count, last_recall_date,
+                   source_event_ids, source_refs_complete,
                    created_at
             FROM memories
             WHERE id = ANY($1::int[])
@@ -609,6 +672,100 @@ async def get_memories_by_ids(memory_ids: list[int]) -> list[dict]:
         )
     by_id = {int(row["id"]): dict(row) for row in rows}
     return [by_id[mid] for mid in ordered_ids if mid in by_id]
+
+
+async def read_memory_source(memory_id: int, window: int = 1, max_sources: int = 3):
+    """按稳定 event_id 读取一条记忆的直接证据及前后文（只看 user/assistant 并对超长消息截断）。"""
+    pool = await db_core.get_pool()
+    async with pool.acquire() as conn:
+        memory = await conn.fetchrow(
+            """SELECT id, content, source_session, source_event_ids,
+                      source_refs_complete
+               FROM memories WHERE id = $1""",
+            memory_id,
+        )
+        if not memory:
+            return None
+        all_source_event_ids = list(memory["source_event_ids"] or [])
+        source_event_ids = all_source_event_ids[:max(0, int(max_sources))]
+        omitted_source_count = max(0, len(all_source_event_ids) - len(source_event_ids))
+        source_rows = await conn.fetch(
+            """SELECT event_id, session_id
+               FROM conversations
+               WHERE event_id = ANY($1::text[])
+                 AND (deleted_at IS NULL OR deletion_scope = 'superseded')""",
+            source_event_ids,
+        ) if source_event_ids else []
+        source_by_id = {row["event_id"]: row for row in source_rows}
+        keywords = db_search.extract_search_keywords(memory["content"] or "")
+        contexts = []
+        missing_event_ids = []
+        for event_id in source_event_ids:
+            source = source_by_id.get(event_id)
+            if source is None:
+                missing_event_ids.append(event_id)
+                continue
+            rows = await conn.fetch(
+                """WITH ranked AS (
+                       SELECT event_id, session_id, role, content, model, created_at,
+                              deleted_at, deletion_scope, supersedes_event_id,
+                              row_number() OVER (ORDER BY created_at, id) AS position
+                       FROM conversations
+                       WHERE session_id = $1
+                         AND role IN ('user', 'assistant')
+                         AND (deleted_at IS NULL
+                              OR (event_id = $2 AND deletion_scope = 'superseded'))
+                   ), source AS (
+                       SELECT position FROM ranked WHERE event_id = $2
+                   )
+                   SELECT ranked.event_id, ranked.session_id, ranked.role,
+                          ranked.content, ranked.model, ranked.created_at,
+                          ranked.deleted_at IS NOT NULL AS archived,
+                          ranked.deletion_scope, ranked.supersedes_event_id,
+                          ranked.event_id = $2 AS is_source
+                   FROM ranked, source
+                   WHERE ranked.position BETWEEN source.position - $3
+                                             AND source.position + $3
+                   ORDER BY ranked.position""",
+                source["session_id"],
+                event_id,
+                window,
+            )
+            messages = []
+            for row in rows:
+                item = dict(row)
+                raw_content = item.get("content") or ""
+                if item.get("is_source"):
+                    max_chars = db_search._FULL_CONTENT_MAX_CHARS
+                    if len(raw_content) > max_chars:
+                        item["content"] = db_search._content_excerpt(raw_content, max_chars, keywords)
+                        item["truncated"] = True
+                    else:
+                        item["truncated"] = False
+                else:
+                    if len(raw_content) > 500:
+                        item["content"] = db_search._content_excerpt(raw_content, 500, ())
+                        item["truncated"] = True
+                    else:
+                        item["truncated"] = False
+                messages.append(item)
+            contexts.append({
+                "source_event_id": event_id,
+                "session_id": source["session_id"],
+                "messages": messages,
+            })
+    return {
+        "memory": dict(memory),
+        "source_refs_complete": (
+            memory["source_refs_complete"] is True
+            and not missing_event_ids
+            and omitted_source_count == 0
+        ),
+        "source_refs_declared_complete": memory["source_refs_complete"] is True,
+        "missing_event_ids": missing_event_ids,
+        "omitted_source_count": omitted_source_count,
+        "contexts": contexts,
+    }
 
 
 async def claim_due_reminders(lease_seconds: float) -> list:
@@ -747,12 +904,23 @@ async def _source_covered_memory_ids(source_message_ids) -> list[int]:
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT id FROM memories
-               WHERE is_active = TRUE
-                 AND layer = 1
-                 AND source_content_intact = TRUE
-                 AND cardinality(source_message_ids) > 0
-                 AND source_message_ids <@ $1::integer[]""",
+            """WITH recalled AS (
+                   SELECT COALESCE(array_agg(event_id), '{}'::text[]) AS event_ids
+                   FROM conversations WHERE id = ANY($1::integer[])
+               )
+               SELECT memory.id FROM memories AS memory, recalled
+               WHERE memory.is_active = TRUE
+                 AND memory.layer = 1
+                 AND memory.source_content_intact = TRUE
+                 AND (
+                     (memory.source_refs_complete = TRUE
+                      AND cardinality(memory.source_event_ids) > 0
+                      AND memory.source_event_ids <@ recalled.event_ids)
+                     OR
+                     (memory.source_event_ids IS NULL
+                      AND cardinality(source_message_ids) > 0
+                      AND source_message_ids <@ $1::integer[])
+                 )""",
             message_ids,
         )
     return [int(row["id"]) for row in rows]
@@ -1546,7 +1714,8 @@ async def get_recent_memories(limit: int = 20, include_archived: bool = False):
         rows = await conn.fetch(
             """SELECT id, content, importance, source_session, created_at,
                       layer, title, is_active, is_pinned, event_date,
-                      remind_at, reminder_delivered_at
+                      remind_at, reminder_delivered_at,
+                      source_event_ids, source_refs_complete
                FROM memories
                WHERE ($2::boolean OR is_active = TRUE)
                ORDER BY id DESC LIMIT $1""",
@@ -1574,7 +1743,8 @@ async def get_all_memories():
             SELECT id, content, importance, source_session, created_at,
                    layer, title, is_active, is_pinned, merged_from, event_date, superseded_by,
                    remind_at, reminder_delivered_at,
-                   source_message_ids, source_content_intact
+                   source_message_ids, source_content_intact,
+                   source_event_ids, source_refs_complete
             FROM memories ORDER BY id
         """)
         memories = [dict(r) for r in rows]
@@ -1787,13 +1957,23 @@ async def import_memories_v2(
                         )
                         if source_count != len(source_message_ids):
                             source_message_ids = None
+                source_event_ids = (
+                    normalize_source_event_ids(mem.get("source_event_ids"))
+                    if schema_version >= 6
+                    else None
+                )
+                source_refs_complete = bool(
+                    source_event_ids
+                    and mem.get("source_refs_complete") is True
+                )
                 row = await conn.fetchrow("""
                     INSERT INTO memories (content, importance, source_session, created_at,
                                           layer, title, is_active, event_date,
                                           remind_at, reminder_delivered_at,
-                                          source_message_ids, source_content_intact, is_pinned)
+                                          source_message_ids, source_content_intact, is_pinned,
+                                          source_event_ids, source_refs_complete)
                     VALUES ($1, $2, $3, COALESCE($4, NOW()), $5, $6, $7, $8,
-                            $9, $10, $11, $12, $13)
+                            $9, $10, $11, $12, $13, $14, $15)
                     RETURNING id
                 """,
                     content,
@@ -1808,8 +1988,13 @@ async def import_memories_v2(
                     _parse_backup_datetime(mem.get("remind_at")),
                     _parse_backup_datetime(mem.get("reminder_delivered_at")),
                     source_message_ids,
-                    bool(source_message_ids and mem.get("source_content_intact") is True),
+                    bool(
+                        (source_event_ids or source_message_ids)
+                        and mem.get("source_content_intact") is True
+                    ),
                     bool(schema_version >= 6 and mem.get("is_pinned") is True),
+                    source_event_ids,
+                    source_refs_complete,
                 )
                 id_map[bid] = int(row["id"])
                 imported += 1
@@ -1877,7 +2062,14 @@ async def import_memories_v2(
         "skipped": skipped,
         "conflicts": conflicts,
         "degraded": degraded,
-        "source_lineage_preserved": bool(schema_version >= 5 and preserve_source_message_ids),
+        "source_lineage_preserved": bool(
+            any(
+                isinstance(mem.get("source_event_ids"), list)
+                and mem.get("source_event_ids")
+                for mem in memories
+            )
+            or (schema_version >= 5 and preserve_source_message_ids)
+        ),
         "total": total,
     }
     if shared.MEMORY_VECTOR_ENABLED:
@@ -1930,7 +2122,8 @@ async def get_all_memories_detail(limit: int = None, layer: int = None,
         rows = await conn.fetch(f"""
             SELECT id, content, importance, source_session, created_at,
                    layer, title, is_active, is_pinned, merged_from, event_date, superseded_by,
-                   remind_at, reminder_delivered_at
+                   remind_at, reminder_delivered_at,
+                   source_event_ids, source_refs_complete
             FROM memories
             {where_clause}
             ORDER BY id
@@ -2203,7 +2396,7 @@ async def merge_memories(memory_ids: list, new_title: str, new_content: str,
             # 后台此刻给某条来源写提醒会等在锁上，提交后它看到的是已归档行，set_memory_reminder 落空、按 new 保住提醒
             rows = await conn.fetch("""
                 SELECT id, layer, is_active, is_pinned, remind_at, reminder_delivered_at,
-                       source_message_ids
+                       source_message_ids, source_event_ids, source_refs_complete
                 FROM memories
                 WHERE id = ANY($1::int[])
                 ORDER BY id
@@ -2244,17 +2437,27 @@ async def merge_memories(memory_ids: list, new_title: str, new_content: str,
                     for row in rows
                     for message_id in row["source_message_ids"]
                 })
+            source_event_ids = sorted({
+                event_id
+                for row in rows
+                for event_id in (row.get("source_event_ids") or [])
+            }) or None
+            source_refs_complete = bool(source_event_ids) and all(
+                row.get("source_event_ids") and row.get("source_refs_complete") is True
+                for row in rows
+            )
 
             # 创建新记忆
             row = await conn.fetchrow("""
                 INSERT INTO memories (
                     content, importance, layer, title, is_active, merged_from, event_date,
+                    source_event_ids, source_refs_complete,
                     source_message_ids, source_content_intact
                 )
-                VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, FALSE)
+                VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8, $9, FALSE)
                 RETURNING id
             """, new_content, importance, layer, new_title, memory_ids, event_date,
-                source_message_ids)
+                source_event_ids, source_refs_complete, source_message_ids)
             new_id = row['id'] if row else None
 
             # 将来源记忆标记为不活跃，与新记忆一起提交

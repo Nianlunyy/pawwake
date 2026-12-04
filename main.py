@@ -14,9 +14,10 @@ Module map:
   db/*                   PostgreSQL core, search, conversation, memory domains
 """
 
+import asyncio
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import Depends, FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -51,6 +52,24 @@ def sanitize_exception_message(msg: str) -> str:
     return re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s]*@', r'\1***@', str(msg))
 
 
+async def _cleanup_superseded_events_forever():
+    await asyncio.sleep(
+        db_conversations.SUPERSEDED_EVENT_CLEANUP_INITIAL_DELAY_SECONDS
+    )
+    while True:
+        try:
+            deleted = await db_conversations.cleanup_unreferenced_superseded_events()
+            if deleted:
+                print(f"🧹 已清理 {deleted} 条过期且无记忆引用的旧版对话事件")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"⚠️ 清理旧版对话事件失败: {exc}")
+        await asyncio.sleep(
+            db_conversations.SUPERSEDED_EVENT_CLEANUP_INTERVAL_SECONDS
+        )
+
+
 @asynccontextmanager
 async def gateway_lifespan(app: FastAPI):
     """初始化持久化配置；记忆关闭时仍保留 Dashboard 与对话线状态。"""
@@ -65,6 +84,7 @@ async def gateway_lifespan(app: FastAPI):
         yield
         return
 
+    cleanup_task = None
     db_search.pause_embedding_state("向量状态尚未加载")
     try:
         await db_core.init_tables()
@@ -138,6 +158,7 @@ async def gateway_lifespan(app: FastAPI):
             print(f"🔗 活跃对话线(ENV→DB): {shared.PARTITION_SESSION_ID}")
         if shared.CACHE_PARTITION_ENABLED:
             print(f"🔒 分区缓存已启用: X={shared.CACHE_PARTITION_X}, 摘要模型={shared.CACHE_SUMMARY_MODEL or '（未配置，纯轮转模式）'}")
+        cleanup_task = asyncio.create_task(_cleanup_superseded_events_forever())
     except Exception as e:
         err_type = type(e).__name__
         sanitized_msg = sanitize_exception_message(str(e))
@@ -149,6 +170,10 @@ async def gateway_lifespan(app: FastAPI):
     
     yield
     
+    if cleanup_task:
+        cleanup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup_task
     await db_core.close_pool()
 
 
@@ -160,7 +185,7 @@ async def lifespan(app: FastAPI):
 
 
 
-app = FastAPI(title="Pawwake", version="4.2.1", lifespan=lifespan)
+app = FastAPI(title="Pawwake", version="4.3.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.mount("/mcp", mcp_http_app, name="mcp")
 
