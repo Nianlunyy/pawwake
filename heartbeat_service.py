@@ -41,6 +41,10 @@ _active_background_tasks: set[asyncio.Task] = set()
 # 后台异步模式（Worker Cron 使用 ?background=1）响应已在 <100ms 提前返回，允许更充裕的思考时间。
 HEARTBEAT_UPSTREAM_TIMEOUT = float(os.getenv("HEARTBEAT_UPSTREAM_TIMEOUT", "75.0"))
 HEARTBEAT_BACKGROUND_TIMEOUT = float(os.getenv("HEARTBEAT_BACKGROUND_TIMEOUT", "240.0"))
+# 单次上游请求的最长等待，避免一个卡住的请求吃光整个总预算（超时后可降思考等级重试一次）
+HEARTBEAT_STEP_TIMEOUT = float(os.getenv("HEARTBEAT_STEP_TIMEOUT", "90.0"))
+HEARTBEAT_FAILURE_RETRY_MINUTES = 12
+HEARTBEAT_RETRY_ALARM_TYPE = "retry_after_failure"
 
 # 二阶段/三阶段后台工具探索步数与耗时熔断阈值（不篡改顶层 tools，靠 tool_result 系统强提示优雅收尾）
 MAX_TOOL_STEPS = 3
@@ -1468,6 +1472,30 @@ async def _run_heartbeat_tick_locked(
             except Exception as exc:
                 logger.warning("Failed to consume wake alarm %s: %s", due_alarm_id, exc)
 
+    async def _reschedule_alarm_after_failure():
+        """上游失败/超时：保留闹钟意图，延后补发一次（仅 1 次，补发再失败才放弃）。"""
+        if not due_alarm_id:
+            return
+        already_retry = isinstance(due_alarm, dict) and due_alarm.get("alarm_type") == HEARTBEAT_RETRY_ALARM_TYPE
+        if already_retry:
+            print(
+                f"🚨 自主唤醒补发仍失败，放弃本次闹钟（原因记录: {due_alarm_reason[:60]!r}），疑似上游持续不稳定",
+                flush=True,
+            )
+            await _consume_due_alarm(None)
+            return
+        try:
+            await db_conversations.upsert_wake_alarm(
+                session_id,
+                HEARTBEAT_FAILURE_RETRY_MINUTES,
+                due_alarm_reason,
+                alarm_type=HEARTBEAT_RETRY_ALARM_TYPE,
+                now_utc=gate["now_utc"],
+            )
+        except Exception as exc:
+            logger.warning("Failed to reschedule wake alarm %s: %s", due_alarm_id, exc)
+            await _consume_due_alarm(None)
+
     envelope = await db_conversations.get_session_envelope_snapshot(session_id) or {}
     model = envelope.get("model") or shared.DEFAULT_MODEL
     if not model:
@@ -1611,6 +1639,7 @@ async def _run_heartbeat_tick_locked(
     tool_round = 0
     forced_wrap_up = False
     thought_leak_retries = 0
+    step_timeout_retried = False
     retry_with_low_thinking = False
     tools_used: list[str] = []
     search_citations: dict[str, dict] = {}
@@ -1622,7 +1651,7 @@ async def _run_heartbeat_tick_locked(
 
     async def _finalize_failed_tick():
         await _record_heartbeat_attempt_safe(session_id, gate["now_utc"])
-        await _consume_due_alarm(None)
+        await _reschedule_alarm_after_failure()
         if tool_round >= 2:
             try:
                 await db_conversations.increment_daily_surf_count(session_id, now_local.date())
@@ -1657,7 +1686,7 @@ async def _run_heartbeat_tick_locked(
                 }
             elif "reasoning_effort" in req_body:
                 req_body["reasoning_effort"] = "low"
-        step_timeout = max(5.0, min(timeout_seconds, deadline_mono - time.monotonic()))
+        step_timeout = max(5.0, min(timeout_seconds, HEARTBEAT_STEP_TIMEOUT, deadline_mono - time.monotonic()))
 
         try:
             async with httpx.AsyncClient(timeout=step_timeout) as client:
@@ -1672,6 +1701,11 @@ async def _run_heartbeat_tick_locked(
                 )
         except httpx.TimeoutException as exc:
             logger.warning("req=%s Heartbeat upstream timeout (%.1fs): %s", req_id, step_timeout, exc)
+            if not step_timeout_retried and deadline_mono - time.monotonic() > 30.0:
+                step_timeout_retried = True
+                retry_with_low_thinking = True
+                print(f"🔁 req={req_id} 自主唤醒上游单步超时，降低思考等级后重试一次", flush=True)
+                continue
             await _finalize_failed_tick()
             return {"status": "upstream_timeout", "session_id": session_id}
 
@@ -1927,11 +1961,13 @@ async def _run_heartbeat_tick_locked(
     if final_msg_obj.get("tool_calls") and not capsules and chat_is_silent:
         print(f"🤫 req={req_id} 工具熔断后无有效正文或胶囊，静默收尾")
         await _record_heartbeat_attempt_safe(session_id, gate["now_utc"])
-        await _consume_due_alarm(None)
         if next_wake_spec:
+            await _consume_due_alarm(None)
             await db_conversations.upsert_wake_alarm(
                 session_id, next_wake_spec["minutes"], next_wake_spec["reason"], now_utc=gate["now_utc"]
             )
+        else:
+            await _reschedule_alarm_after_failure()
         return {"status": "silent", "reason": "tool_circuit_breaker", "session_id": session_id, "next_wake": next_wake_spec}
 
     if not capsules and chat_is_silent:
