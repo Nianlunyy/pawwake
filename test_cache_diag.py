@@ -884,8 +884,8 @@ class TestCacheDiag(unittest.TestCase):
         self.assertGreater(len(chunks), 0)
         print("✅ 用例16 验证通过：429 重试耗尽且错误透传完毕后，既无 🔌 也无 🔥")
 
-    def test_case_17_image_turn_with_tool_choice_none_preserves_tools_verbatim(self):
-        """用例⑰：带图轮次携带完整 tools + tool_choice='none' 时，转发给 Vertex 的请求原样保留两者且 tools同=Y"""
+    def test_case_17_image_turn_preserves_tools_without_tool_choice_none(self):
+        """用例⑰：带图轮次与纯文字轮次保持一致（携带完整 tools、不附带 tool_choice='none'），转发给 Vertex 的请求一致且 tools同=Y"""
         tools_payload = [
             {
                 "type": "function",
@@ -933,7 +933,6 @@ class TestCacheDiag(unittest.TestCase):
                 "stream": True,
                 "req_id": "img17b",
                 "tools": tools_payload,
-                "tool_choice": "none",
                 "messages": [
                     {"role": "system", "content": "CLIENT_STATIC_SYS"},
                     {
@@ -978,13 +977,13 @@ class TestCacheDiag(unittest.TestCase):
         self.assertEqual(sent_payloads[0]["tools"], tools_payload)
         self.assertNotIn("tool_choice", sent_payloads[0])
         self.assertEqual(sent_payloads[1]["tools"], tools_payload)
-        self.assertEqual(sent_payloads[1].get("tool_choice"), "none")
+        self.assertNotIn("tool_choice", sent_payloads[1])
         self.assertIn("req=img17b 前缀对比:", out)
         self.assertIn("tools同=Y", out)
-        print("✅ 用例17 验证通过：带图轮次保留原样 tools 与 tool_choice='none'，前缀诊断 tools同=Y")
+        print("✅ 用例17 验证通过：带图轮次保留原样 tools 且不含 tool_choice，前缀诊断 tools同=Y")
 
-    def test_case_18_gateway_image_turn_fallback_restores_tools_and_sets_tool_choice_none(self):
-        """用例⑱：若客户端带图时漏传 tools，网关兜底从最近快照补回完整 tools 并设 tool_choice='none'"""
+    def test_case_18_gateway_image_turn_fallback_restores_tools_without_tool_choice_none(self):
+        """用例⑱：若客户端带图时漏传 tools，网关兜底从最近快照补回完整 tools 且不注入 tool_choice='none'"""
         tools_payload = [
             {"type": "function", "function": {"name": "search_web", "parameters": {}}},
             {"type": "function", "function": {"name": "draw_secret_cards", "parameters": {}}},
@@ -1059,10 +1058,10 @@ class TestCacheDiag(unittest.TestCase):
         out = buf.getvalue()
         self.assertEqual(len(sent_payloads), 2)
         self.assertEqual(sent_payloads[1]["tools"], tools_payload)
-        self.assertEqual(sent_payloads[1].get("tool_choice"), "none")
+        self.assertNotIn("tool_choice", sent_payloads[1])
         self.assertIn("req=img18b 前缀对比:", out)
         self.assertIn("tools同=Y", out)
-        print("✅ 用例18 验证通过：网关兜底自动补回 tools 并设置 tool_choice='none'")
+        print("✅ 用例18 验证通过：网关兜底自动补回 tools 且不注入 tool_choice='none'")
 
     def test_case_19_heartbeat_client_sys_hash_and_tools_align_with_main_chat(self):
         """用例⑲：心跳与主聊天共用相同的 client_sys 哈希口径与完整 tools，日志显示 tools同=Y"""

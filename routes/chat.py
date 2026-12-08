@@ -1381,7 +1381,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
     # [Gemini/Vertex AI 专用] 工具返回缓冲防 429 END
     # =========================================================================
 
-    # 网关侧带图兜底：若客户端带图发送时漏传/清空了 tools，则从最近完整 tools 补回并设 tool_choice="none"，保住前缀缓存
+    # 网关侧带图兜底：若客户端带图发送时漏传/清空了 tools，则从最近完整 tools 补回（不加 tool_choice="none"，避免 Vertex 兼容层剥离 tools）
     if not is_auto_wake and not skip_conversation_log and not body.get("tools"):
         has_image_block = any(
             isinstance(m, dict)
@@ -1393,8 +1393,6 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             cached_tools = _LAST_NONEMPTY_TOOLS.get(session_id)
             if isinstance(cached_tools, list) and cached_tools:
                 body["tools"] = list(cached_tools)
-                if body.get("tool_choice") is None:
-                    body["tool_choice"] = "none"
 
     # 保存顶层环境镜像快照（供后台自主唤醒复用与主聊天完全一致的 client_sys + tools，死守 BP1 前缀缓存）
     if (
