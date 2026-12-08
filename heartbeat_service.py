@@ -10,6 +10,7 @@ Provides:
 """
 
 import asyncio
+import hashlib
 import html as html_lib
 import ipaddress
 import json
@@ -1502,7 +1503,7 @@ async def _run_heartbeat_tick_locked(
         return {"status": "skipped_no_model", "session_id": session_id}
 
     weather_text = await fetch_local_weather()
-    snapshot_tools = chat_routes._strip_secret_cards_tool(envelope.get("tools") or [])
+    snapshot_tools = list(envelope.get("tools") or []) if isinstance(envelope.get("tools"), list) else []
     tool_executor_origin = _resolve_tool_executor_origin(envelope)
     tool_config = await get_effective_tool_config()
     raw_turn_max = tool_config.get("tavily_max_results")
@@ -1623,11 +1624,17 @@ async def _run_heartbeat_tick_locked(
 
     req_id = f"hb{int(time.time()) % 10000:04d}"
     try:
+        hb_client_sys = (
+            hashlib.sha256(client_system_text.encode("utf-8")).hexdigest()[:8]
+            if client_system_text
+            else "none"
+        )
         chat_routes.diagnose_cache_prefix(
             session_id,
             base_req_body,
             req_id=req_id,
             db_history=len(db_msgs),
+            client_sys=hb_client_sys,
         )
     except Exception:
         pass

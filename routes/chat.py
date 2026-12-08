@@ -743,14 +743,8 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
     if auxiliary_title_request:
         print("⏭️  检测到标题生成请求：跳过分区缓存、记忆注入、对话存储和会话 Token 统计")
 
-    # ---------- 自动唤醒通道绝对隔离：屏蔽暗牌注入与 draw_secret_cards 工具 ----------
+    # ---------- 自动唤醒通道绝对隔离：屏蔽暗牌注入（保留顶层 tools 声明以对齐前缀缓存，执行层硬拦截 draw_secret_cards） ----------
     is_auto_wake = _is_auto_wake_request(request, body)
-    if is_auto_wake and isinstance(body.get("tools"), list):
-        filtered_tools = _strip_secret_cards_tool(body["tools"])
-        if filtered_tools:
-            body["tools"] = filtered_tools
-        else:
-            body.pop("tools", None)
     secret_hand_hint = await _resolve_secret_hand_hint_for_chat(
         request,
         skip_conversation_log=skip_conversation_log,
@@ -1387,6 +1381,21 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
     # [Gemini/Vertex AI 专用] 工具返回缓冲防 429 END
     # =========================================================================
 
+    # 网关侧带图兜底：若客户端带图发送时漏传/清空了 tools，则从最近完整 tools 补回并设 tool_choice="none"，保住前缀缓存
+    if not is_auto_wake and not skip_conversation_log and not body.get("tools"):
+        has_image_block = any(
+            isinstance(m, dict)
+            and isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            for m in (body.get("messages") or [])
+        )
+        if has_image_block:
+            cached_tools = _LAST_NONEMPTY_TOOLS.get(session_id)
+            if isinstance(cached_tools, list) and cached_tools:
+                body["tools"] = list(cached_tools)
+                if body.get("tool_choice") is None:
+                    body["tool_choice"] = "none"
+
     # 保存顶层环境镜像快照（供后台自主唤醒复用与主聊天完全一致的 client_sys + tools，死守 BP1 前缀缓存）
     if (
         shared.CACHE_PARTITION_ENABLED
@@ -1399,8 +1408,8 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             if cuplivo_origin:
                 shared.CUPLIVO_ORIGIN = cuplivo_origin
             effective_origin = cuplivo_origin or shared.CUPLIVO_ORIGIN
-            raw_tools = _strip_secret_cards_tool(body.get("tools") or [])
-            if isinstance(raw_tools, list) and raw_tools:
+            raw_tools = list(body.get("tools") or []) if isinstance(body.get("tools"), list) else []
+            if raw_tools:
                 _LAST_NONEMPTY_TOOLS[session_id] = raw_tools
                 effective_snapshot_tools = raw_tools
             else:

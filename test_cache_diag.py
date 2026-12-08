@@ -10,6 +10,7 @@ test_cache_diag.py: 验证前缀对比诊断日志与缓存 Usage 诊断日志
 """
 
 import asyncio
+from contextlib import ExitStack
 import hashlib
 import io
 import json
@@ -29,9 +30,13 @@ import shared
 class TestCacheDiag(unittest.TestCase):
     def setUp(self):
         chat_routes._LAST_REQUEST_CACHE.clear()
+        chat_routes._LAST_NONEMPTY_TOOLS.clear()
+        chat_routes._LAST_ENVELOPE_HASH.clear()
 
     def tearDown(self):
         chat_routes._LAST_REQUEST_CACHE.clear()
+        chat_routes._LAST_NONEMPTY_TOOLS.clear()
+        chat_routes._LAST_ENVELOPE_HASH.clear()
 
     def test_case_1_continuous_requests_append_tail(self):
         """用例①：连续两次请求仅末尾新增 → 共同前缀应等于上一次全部"""
@@ -878,6 +883,298 @@ class TestCacheDiag(unittest.TestCase):
         self.assertNotIn("🔥", out)
         self.assertGreater(len(chunks), 0)
         print("✅ 用例16 验证通过：429 重试耗尽且错误透传完毕后，既无 🔌 也无 🔥")
+
+    def test_case_17_image_turn_with_tool_choice_none_preserves_tools_verbatim(self):
+        """用例⑰：带图轮次携带完整 tools + tool_choice='none' 时，转发给 Vertex 的请求原样保留两者且 tools同=Y"""
+        tools_payload = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_web",
+                    "description": "Search the web",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "draw_secret_cards",
+                    "description": "Draw secret cards",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ]
+        sent_payloads = []
+
+        async def mock_send(req, stream=True):
+            sent_payloads.append(json.loads(req.content.decode("utf-8")))
+            return _MockStreamResponse(
+                200,
+                sse_lines=[
+                    'data: {"choices":[{"index":0,"delta":{"content":"收到图啦"}}]}',
+                    'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5000,"prompt_tokens_details":{"cached_tokens":4500}}}',
+                    "data: [DONE]",
+                ],
+            )
+
+        async def run_flow():
+            req1 = _make_mock_request({
+                "model": "google/gemini-4-argon",
+                "stream": True,
+                "req_id": "img17a",
+                "tools": tools_payload,
+                "messages": [
+                    {"role": "system", "content": "CLIENT_STATIC_SYS"},
+                    {"role": "user", "content": "先聊一句纯文字"},
+                ],
+            })
+            req2 = _make_mock_request({
+                "model": "google/gemini-4-argon",
+                "stream": True,
+                "req_id": "img17b",
+                "tools": tools_payload,
+                "tool_choice": "none",
+                "messages": [
+                    {"role": "system", "content": "CLIENT_STATIC_SYS"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                            {"type": "text", "text": "看看这张图"},
+                        ],
+                    },
+                ],
+            })
+            for req in (req1, req2):
+                resp = await chat_routes._chat_completions_inner(req)
+                async for _ in resp.body_iterator:
+                    pass
+
+        buf = io.StringIO()
+        with ExitStack() as stack:
+            for cm in [
+                patch("sys.stdout", buf),
+                patch("httpx.AsyncClient.send", side_effect=mock_send),
+                patch.object(shared, "API_KEY", "test-key"),
+                patch.object(shared, "DATABASE_ENABLED", True),
+                patch.object(shared, "MEMORY_ENABLED", False),
+                patch.object(shared, "CACHE_PARTITION_ENABLED", True),
+                patch.object(shared, "CACHE_PARTITION_X", 15),
+                patch.object(shared, "PARTITION_SESSION_ID", "sid-case17"),
+                patch.object(shared, "get_system_prompt", new=AsyncMock(return_value="STATIC_BASE_SYS")),
+                patch.object(shared, "is_vertex_endpoint", return_value=True),
+                patch.object(shared, "get_vertex_access_token", return_value="mock-token"),
+                patch("db.conversations.get_partition_conversation_messages", new=AsyncMock(return_value=([], None, 0, False))),
+                patch("db.conversations.get_session_cache_state", new=AsyncMock(return_value={"summary_parts": [], "a_start_round": 0})),
+                patch("db.conversations.save_session_envelope_snapshot", new=AsyncMock()),
+                patch("memory_pipeline.build_conversation_recall_text", new=AsyncMock(return_value=("", [], []))),
+                patch("memory_pipeline.process_memories_background", new=AsyncMock()),
+            ]:
+                stack.enter_context(cm)
+            asyncio.run(run_flow())
+
+        out = buf.getvalue()
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertEqual(sent_payloads[0]["tools"], tools_payload)
+        self.assertNotIn("tool_choice", sent_payloads[0])
+        self.assertEqual(sent_payloads[1]["tools"], tools_payload)
+        self.assertEqual(sent_payloads[1].get("tool_choice"), "none")
+        self.assertIn("req=img17b 前缀对比:", out)
+        self.assertIn("tools同=Y", out)
+        print("✅ 用例17 验证通过：带图轮次保留原样 tools 与 tool_choice='none'，前缀诊断 tools同=Y")
+
+    def test_case_18_gateway_image_turn_fallback_restores_tools_and_sets_tool_choice_none(self):
+        """用例⑱：若客户端带图时漏传 tools，网关兜底从最近快照补回完整 tools 并设 tool_choice='none'"""
+        tools_payload = [
+            {"type": "function", "function": {"name": "search_web", "parameters": {}}},
+            {"type": "function", "function": {"name": "draw_secret_cards", "parameters": {}}},
+        ]
+        sent_payloads = []
+
+        async def mock_send(req, stream=True):
+            sent_payloads.append(json.loads(req.content.decode("utf-8")))
+            return _MockStreamResponse(
+                200,
+                sse_lines=[
+                    'data: {"choices":[{"index":0,"delta":{"content":"看到图了"}}]}',
+                    'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+                    "data: [DONE]",
+                ],
+            )
+
+        async def run_flow():
+            req1 = _make_mock_request({
+                "model": "google/gemini-4-argon",
+                "stream": True,
+                "req_id": "img18a",
+                "tools": tools_payload,
+                "messages": [
+                    {"role": "system", "content": "CLIENT_STATIC_SYS"},
+                    {"role": "user", "content": "第一轮带 tools"},
+                ],
+            })
+            req2 = _make_mock_request({
+                "model": "google/gemini-4-argon",
+                "stream": True,
+                "req_id": "img18b",
+                "messages": [
+                    {"role": "system", "content": "CLIENT_STATIC_SYS"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+                            {"type": "text", "text": "第二轮带图但客户端没传 tools"},
+                        ],
+                    },
+                ],
+            })
+            for req in (req1, req2):
+                resp = await chat_routes._chat_completions_inner(req)
+                async for _ in resp.body_iterator:
+                    pass
+
+        buf = io.StringIO()
+        with ExitStack() as stack:
+            for cm in [
+                patch("sys.stdout", buf),
+                patch("httpx.AsyncClient.send", side_effect=mock_send),
+                patch.object(shared, "API_KEY", "test-key"),
+                patch.object(shared, "DATABASE_ENABLED", True),
+                patch.object(shared, "MEMORY_ENABLED", False),
+                patch.object(shared, "CACHE_PARTITION_ENABLED", True),
+                patch.object(shared, "CACHE_PARTITION_X", 15),
+                patch.object(shared, "PARTITION_SESSION_ID", "sid-case18"),
+                patch.object(shared, "get_system_prompt", new=AsyncMock(return_value="STATIC_BASE_SYS")),
+                patch.object(shared, "is_vertex_endpoint", return_value=True),
+                patch.object(shared, "get_vertex_access_token", return_value="mock-token"),
+                patch("db.conversations.get_partition_conversation_messages", new=AsyncMock(return_value=([], None, 0, False))),
+                patch("db.conversations.get_session_cache_state", new=AsyncMock(return_value={"summary_parts": [], "a_start_round": 0})),
+                patch("db.conversations.save_session_envelope_snapshot", new=AsyncMock()),
+                patch("memory_pipeline.build_conversation_recall_text", new=AsyncMock(return_value=("", [], []))),
+                patch("memory_pipeline.process_memories_background", new=AsyncMock()),
+            ]:
+                stack.enter_context(cm)
+            asyncio.run(run_flow())
+
+        out = buf.getvalue()
+        self.assertEqual(len(sent_payloads), 2)
+        self.assertEqual(sent_payloads[1]["tools"], tools_payload)
+        self.assertEqual(sent_payloads[1].get("tool_choice"), "none")
+        self.assertIn("req=img18b 前缀对比:", out)
+        self.assertIn("tools同=Y", out)
+        print("✅ 用例18 验证通过：网关兜底自动补回 tools 并设置 tool_choice='none'")
+
+    def test_case_19_heartbeat_client_sys_hash_and_tools_align_with_main_chat(self):
+        """用例⑲：心跳与主聊天共用相同的 client_sys 哈希口径与完整 tools，日志显示 tools同=Y"""
+        import datetime as _dt
+        import heartbeat_service
+
+        client_sys_text = "CLIENT_STATIC_SYS"
+        expected_sys_hash = hashlib.sha256(client_sys_text.encode("utf-8")).hexdigest()[:8]
+        tools_payload = [
+            {"type": "function", "function": {"name": "search_web", "parameters": {}}},
+            {"type": "function", "function": {"name": "draw_secret_cards", "parameters": {}}},
+        ]
+        now = _dt.datetime(2026, 12, 8, 2, 0, tzinfo=_dt.timezone.utc)
+        snapshot = {
+            "client_system_text": client_sys_text,
+            "tools": tools_payload,
+            "model": "google/gemini-4-argon",
+        }
+        sent_bodies = []
+
+        async def mock_send(req, stream=True):
+            return _MockStreamResponse(
+                200,
+                sse_lines=[
+                    'data: {"choices":[{"index":0,"delta":{"content":"主聊天回复"}}]}',
+                    'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}',
+                    "data: [DONE]",
+                ],
+            )
+
+        async def mock_hb_post(client, url, api_key, body, **kwargs):
+            sent_bodies.append(body)
+            return _MockStreamResponse(200, sse_lines=[])
+
+        # _post_chat_completion_with_429_retry returns an object with status_code and .json()
+        class _FakeJsonResp:
+            status_code = 200
+            def json(self):
+                return {"choices": [{"message": {"role": "assistant", "content": "[SILENT]"}}], "usage": {}}
+
+        async def fake_hb_post(client, url, api_key, body, **kwargs):
+            sent_bodies.append(body)
+            return _FakeJsonResp()
+
+        async def run_flow():
+            req = _make_mock_request({
+                "model": "google/gemini-4-argon",
+                "stream": True,
+                "req_id": "main19",
+                "tools": tools_payload,
+                "messages": [
+                    {"role": "system", "content": client_sys_text},
+                    {"role": "user", "content": "晚安"},
+                ],
+            })
+            resp = await chat_routes._chat_completions_inner(req)
+            async for _ in resp.body_iterator:
+                pass
+            await heartbeat_service.run_heartbeat_tick(now_utc=now)
+
+        buf = io.StringIO()
+        with ExitStack() as stack:
+            for cm in [
+                patch("sys.stdout", buf),
+                patch("httpx.AsyncClient.send", side_effect=mock_send),
+                patch.object(shared, "API_KEY", "test-key"),
+                patch.object(shared, "DATABASE_ENABLED", True),
+                patch.object(shared, "HEARTBEAT_ENABLED", True),
+                patch.object(shared, "MEMORY_ENABLED", False),
+                patch.object(shared, "CACHE_PARTITION_ENABLED", True),
+                patch.object(shared, "CACHE_PARTITION_X", 15),
+                patch.object(shared, "PARTITION_SESSION_ID", "sid-case19"),
+                patch.object(shared, "get_system_prompt", new=AsyncMock(return_value="STATIC_BASE_SYS")),
+                patch.object(shared, "is_vertex_endpoint", return_value=True),
+                patch.object(shared, "get_vertex_access_token", return_value="mock-token"),
+                patch.object(heartbeat_service, "resolve_target_session_id", new=AsyncMock(return_value="sid-case19")),
+                patch.object(heartbeat_service, "evaluate_heartbeat_gate", new=AsyncMock(return_value={
+                    "allowed": True,
+                    "now_utc": now,
+                    "now_local": heartbeat_service._to_local_dt(now),
+                    "elapsed_minutes": 60.0,
+                    "interaction_gap_minutes": 60.0,
+                    "unread_proactive_chat": 0,
+                    "has_due_alarm": False,
+                    "due_alarm": None,
+                    "stats": {"latest_id": 10},
+                })),
+                patch.object(heartbeat_service, "fetch_local_weather", new=AsyncMock(return_value="")),
+                patch("db.conversations.get_session_envelope_snapshot", new=AsyncMock(return_value=snapshot)),
+                patch("db.conversations.get_active_proactive_topics", new=AsyncMock(return_value=[])),
+                patch("db.conversations.get_partition_conversation_messages", new=AsyncMock(return_value=([], None, 0, False))),
+                patch("db.conversations.get_session_cache_state", new=AsyncMock(return_value={"summary_parts": [], "a_start_round": 0})),
+                patch("db.conversations.save_session_envelope_snapshot", new=AsyncMock()),
+                patch("db.conversations.record_heartbeat_attempt", new=AsyncMock()),
+                patch("memory_pipeline.build_conversation_recall_text", new=AsyncMock(return_value=("", [], []))),
+                patch("memory_pipeline.process_memories_background", new=AsyncMock()),
+                patch.object(chat_routes, "_post_chat_completion_with_429_retry", side_effect=fake_hb_post),
+            ]:
+                stack.enter_context(cm)
+            asyncio.run(run_flow())
+
+        out = buf.getvalue()
+        self.assertEqual(len(sent_bodies), 1)
+        self.assertEqual(sent_bodies[0]["tools"], tools_payload)
+        self.assertIn(f"client_sys={expected_sys_hash}", out)
+        # 第二条前缀对比来自心跳，应与主聊天一致且 tools同=Y
+        diag_lines = [line for line in out.splitlines() if "前缀对比:" in line]
+        self.assertEqual(len(diag_lines), 2)
+        self.assertIn(f"client_sys={expected_sys_hash}", diag_lines[0])
+        self.assertIn(f"client_sys={expected_sys_hash}", diag_lines[1])
+        self.assertIn("tools同=Y", diag_lines[1])
+        print("✅ 用例19 验证通过：心跳与主聊天 client_sys 哈希一致且 tools同=Y")
 
 
 def _make_mock_request(body_dict, headers_dict=None):

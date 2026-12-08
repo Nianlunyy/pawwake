@@ -427,7 +427,7 @@ class SecretCardsTests(unittest.TestCase):
                 )
                 await chat_routes._chat_completions_inner(req_human)
 
-                # 2) 自动唤醒通道请求（带 X-Pawwake-Source: cron）：绝对隔离！不注入暗牌提示，且向模型隐藏 draw_secret_cards
+                # 2) 自动唤醒通道请求（带 X-Pawwake-Source: cron）：隔离暗牌手牌注入，但保留完整 tools 声明以对齐前缀缓存
                 req_cron = FakeRequest(
                     body={
                         "model": "claude-sonnet-4-5",
@@ -468,12 +468,12 @@ class SecretCardsTests(unittest.TestCase):
         self.assertIn("温热香薰精油", human_user_text)
         self.assertEqual([t["function"]["name"] for t in human_body["tools"]], ["search_web", "draw_secret_cards"])
 
-        # 验证 2：自动唤醒通道完全隔离
+        # 验证 2：自动唤醒通道不注入暗牌手牌，且顶层 tools 与主聊天保持一致以对齐前缀缓存
         cron_full_text = json.dumps(cron_body["messages"], ensure_ascii=False)
         self.assertNotIn("<secret_wish_hint>", cron_full_text)
         self.assertNotIn("轻描背脊", cron_full_text)
         self.assertNotIn("温热香薰精油", cron_full_text)
-        self.assertEqual([t["function"]["name"] for t in cron_body["tools"]], ["search_web"])
+        self.assertEqual([t["function"]["name"] for t in cron_body["tools"]], ["search_web", "draw_secret_cards"])
 
         # 验证 3：Worker 头透传正常注入
         hdr_user_text = json.dumps(hdr_body["messages"][-1], ensure_ascii=False)
@@ -491,7 +491,7 @@ class SecretCardsTests(unittest.TestCase):
         parsed = json.loads(res_text)
         self.assertIn("禁用", parsed["error"])
 
-        # 2) _run_heartbeat_tick_locked 从 snapshot_tools 中剔除 draw_secret_cards 且绝不注入 secret_wish_hint
+        # 2) _run_heartbeat_tick_locked 保留 snapshot_tools（含 draw_secret_cards）以对齐主聊天前缀缓存，绝不注入 secret_wish_hint，由执行层拦截
         now = datetime(2026, 11, 19, 6, 0, tzinfo=timezone.utc)
         snapshot = {
             "client_system_text": "client sys",
@@ -539,7 +539,7 @@ class SecretCardsTests(unittest.TestCase):
         self.assertEqual(res["status"], "silent")
         self.assertEqual(len(sent_bodies), 1)
         hb_tool_names = [t["function"]["name"] for t in sent_bodies[0]["tools"]]
-        self.assertEqual(hb_tool_names, ["search_web"])
+        self.assertEqual(hb_tool_names, ["search_web", "draw_secret_cards"])
         self.assertNotIn("<secret_wish_hint>", json.dumps(sent_bodies[0]["messages"], ensure_ascii=False))
 
 
