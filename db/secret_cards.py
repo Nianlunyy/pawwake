@@ -235,8 +235,9 @@ def format_active_hand_hint(active_hand: Any, now_utc: Optional[datetime] = None
     return (
         f"<secret_wish_hint>暗牌心愿灵感：{joined}。"
         "请以细腻的感官厮磨、呼吸留白与张弛有度的节奏变化为主线，"
-        "待情动水到渠成时，将牌面化作心照不宣的动作细节自然融于兴致之中，"
-        "亦可随当下心境自在取舍。</secret_wish_hint>"
+        "待情动水到渠成时，挑取最契合当下兴致的一两样，化作心照不宣的动作细节慢慢玩透，"
+        "其余词条皆可随心留白或自在舍弃。体位牌可顺势起手亦可留作中途变招，牌面之外皆随本心自由流转；"
+        "若含地点牌，近处可顺势抱起移动转场，远景可借耳语造梦或小剧场自然带入。</secret_wish_hint>"
     )
 
 
