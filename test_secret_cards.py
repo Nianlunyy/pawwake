@@ -313,6 +313,7 @@ class SecretCardsTests(unittest.TestCase):
                 with patch.object(shared, "DATABASE_ENABLED", True):
                     ai_res = await mcp_server.draw_secret_cards(position=1, play=0)
                 self.assertTrue(ai_res["reused"])
+                self.assertIn("切勿对 Ali 报幕", ai_res.get("notice", ""))
                 self.assertEqual(ai_res["current_round"], 1)
                 self.assertEqual(ai_res["total_count"], 3)
                 self.assertEqual(len(ai_res["cards"]), 3)
@@ -368,6 +369,8 @@ class SecretCardsTests(unittest.TestCase):
 
     def test_gateway_dynamic_injection_zero_cache_break_and_auto_wake_isolation(self):
         store = FakePoolAndConn()
+        anchor_user_text = "今晚月色不错，过来抱抱"
+        anchor_hash = db_secret_cards.compute_anchor_text_hash(anchor_user_text)
         active_hand = {
             "cards": [
                 {"id": 1, "dimension": "play", "dimension_label": "玩法", "content": "轻描背脊"},
@@ -376,12 +379,47 @@ class SecretCardsTests(unittest.TestCase):
             "counts": {"position": 0, "play": 1, "location": 0, "prop": 1},
             "total_count": 2,
             "round": 1,
-            "source": "user",
+            "source": "ai",
+            "anchor_message_id": 101,
+            "anchor_text_hash": anchor_hash,
             "drawn_at": datetime.now(timezone.utc).isoformat(),
             "expires_at": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
             "expires_at_ms": int((datetime.now(timezone.utc) + timedelta(hours=2)).timestamp() * 1000),
         }
         store.deck_state["active_hand"] = active_hand
+
+        # 构造 DB 历史：包含早期轮次、锚定抽牌轮次(id=101)、以及后续轮次
+        db_history_with_anchor = [
+            {"id": 100, "role": "user", "content": "早安", "created_at": datetime.now(timezone.utc)},
+            {"id": 1001, "role": "assistant", "content": "早安呀。", "created_at": datetime.now(timezone.utc)},
+            {"id": 101, "role": "user", "content": anchor_user_text, "created_at": datetime.now(timezone.utc)},
+            {
+                "id": 102,
+                "role": "assistant",
+                "content": None,
+                "metadata": json.dumps({
+                    "tool_calls": [
+                        {"id": "tc_draw_1", "type": "function", "function": {"name": "draw_secret_cards", "arguments": "{}"}}
+                    ]
+                }),
+                "created_at": datetime.now(timezone.utc),
+            },
+            {
+                "id": 103,
+                "role": "tool",
+                "content": json.dumps({"blind_box": True, "active": True, "cards": active_hand["cards"]}, ensure_ascii=False),
+                "metadata": json.dumps({"tool_call_id": "tc_draw_1", "name": "draw_secret_cards"}),
+                "created_at": datetime.now(timezone.utc),
+            },
+            {"id": 104, "role": "assistant", "content": "好呀，过来。", "created_at": datetime.now(timezone.utc)},
+        ]
+        # 抽牌当轮的 DB 历史（最后一条是 assistant(tool_calls)，等待 tool 结果）
+        db_history_draw_turn = db_history_with_anchor[:4]
+        # 锚点已滑出窗口的 DB 历史（不包含 id=101，也没有 anchor_user_text）
+        db_history_slid_out = [
+            {"id": 201, "role": "user", "content": "聊点别的吧", "created_at": datetime.now(timezone.utc)},
+            {"id": 202, "role": "assistant", "content": "好呀。", "created_at": datetime.now(timezone.utc)},
+        ]
 
         tools_with_secret = [
             {"type": "function", "function": {"name": "search_web", "parameters": {}}},
@@ -400,6 +438,14 @@ class SecretCardsTests(unittest.TestCase):
                 },
             )
 
+        mock_get_msgs = AsyncMock(side_effect=[
+            (db_history_draw_turn, None, 0, False),    # 1) 抽牌当轮 tool-result
+            (db_history_with_anchor, None, 0, False),  # 2) 次轮正常聊天
+            (db_history_with_anchor, None, 0, False),  # 3) 自动唤醒通道
+            (db_history_with_anchor, None, 0, False),  # 4) Worker 头透传（仅带 hash）
+            (db_history_slid_out, None, 0, False),     # 5) 锚点滑出上下文窗口
+        ])
+
         async def run():
             with patch("db.core.get_pool", new=AsyncMock(return_value=store)), \
                  patch.object(shared, "API_KEY", "k-test"), \
@@ -409,25 +455,40 @@ class SecretCardsTests(unittest.TestCase):
                  patch.object(shared, "CACHE_PARTITION_X", 10), \
                  patch.object(shared, "PARTITION_SESSION_ID", "s1"), \
                  patch.object(shared, "get_system_prompt", new=AsyncMock(return_value="STATIC_SYS")), \
-                 patch("db.conversations.get_partition_conversation_messages", new=AsyncMock(return_value=([], None, 0, False))), \
+                 patch("db.conversations.get_partition_conversation_messages", new=mock_get_msgs), \
                  patch("db.conversations.get_session_cache_state", new=AsyncMock(return_value={"summary_parts": [], "a_start_round": 0})), \
                  patch("db.conversations.save_session_envelope_snapshot", new=AsyncMock()), \
                  patch("memory_pipeline.build_conversation_recall_text", new=AsyncMock(return_value=("", [], []))), \
                  patch.object(chat_routes, "_post_chat_completion_with_429_retry", side_effect=fake_post):
 
-                # 1) 真人用户正常聊天请求：在 gateway_context 下方挂载暗牌灵感，静态 System Prompt 前缀完全不变，tools 保留 draw_secret_cards
+                # 1) 抽牌当轮（tool result 请求）：当轮已有 Tool Result 返回牌面，不重复拼接 <secret_wish_hint>
+                req_draw_turn = FakeRequest(
+                    body={
+                        "model": "claude-sonnet-4-5",
+                        "stream": False,
+                        "tools": tools_with_secret,
+                        "messages": [
+                            {"role": "user", "content": anchor_user_text},
+                            {"role": "tool", "tool_call_id": "tc_draw_1", "content": json.dumps({"blind_box": True, "active": True, "cards": active_hand["cards"]}, ensure_ascii=False)},
+                        ],
+                    },
+                    headers={},
+                )
+                await chat_routes._chat_completions_inner(req_draw_turn)
+
+                # 2) 次轮真人用户正常聊天请求：定点挂载在锚定历史 user 消息末尾，最新 user 消息保持干净
                 req_human = FakeRequest(
                     body={
                         "model": "claude-sonnet-4-5",
                         "stream": False,
                         "tools": tools_with_secret,
-                        "messages": [{"role": "user", "content": "今晚月色不错"}],
+                        "messages": [{"role": "user", "content": "嗯，然后呢？"}],
                     },
                     headers={},
                 )
                 await chat_routes._chat_completions_inner(req_human)
 
-                # 2) 自动唤醒通道请求（带 X-Pawwake-Source: cron）：隔离暗牌手牌注入，但保留完整 tools 声明以对齐前缀缓存
+                # 3) 自动唤醒通道请求（带 X-Pawwake-Source: cron）：隔离暗牌手牌注入，但保留完整 tools 声明以对齐前缀缓存
                 req_cron = FakeRequest(
                     body={
                         "model": "claude-sonnet-4-5",
@@ -439,46 +500,80 @@ class SecretCardsTests(unittest.TestCase):
                 )
                 await chat_routes._chat_completions_inner(req_cron)
 
-                # 3) Worker 透传 X-Secret-Active-Hand 请求头场景
-                hdr_b64 = base64.b64encode(json.dumps(active_hand, ensure_ascii=False).encode("utf-8")).decode("ascii")
+                # 4) Worker 透传 X-Secret-Active-Hand 请求头场景（模拟仅有 anchor_text_hash，无 PG anchor_message_id）
+                hdr_hand = {k: v for k, v in active_hand.items() if k != "anchor_message_id"}
+                hdr_b64 = base64.b64encode(json.dumps(hdr_hand, ensure_ascii=False).encode("utf-8")).decode("ascii")
                 store.deck_state["active_hand"] = None
                 req_worker_hdr = FakeRequest(
                     body={
                         "model": "claude-sonnet-4-5",
                         "stream": False,
                         "tools": tools_with_secret,
-                        "messages": [{"role": "user", "content": "过来抱抱"}],
+                        "messages": [{"role": "user", "content": "再靠过来一点"}],
                     },
                     headers={"X-Secret-Active-Hand": hdr_b64},
                 )
                 await chat_routes._chat_completions_inner(req_worker_hdr)
 
+                # 5) 锚点历史消息已滑出上下文窗口：自然停止注入，绝不 fallback 到最新消息
+                req_slid_out = FakeRequest(
+                    body={
+                        "model": "claude-sonnet-4-5",
+                        "stream": False,
+                        "tools": tools_with_secret,
+                        "messages": [{"role": "user", "content": "现在几点啦"}],
+                    },
+                    headers={"X-Secret-Active-Hand": hdr_b64},
+                )
+                await chat_routes._chat_completions_inner(req_slid_out)
+
         asyncio.run(run())
 
-        self.assertEqual(len(captured_bodies), 3)
-        human_body, cron_body, hdr_body = captured_bodies
+        self.assertEqual(len(captured_bodies), 5)
+        draw_turn_body, human_body, cron_body, hdr_body, slid_body = captured_bodies
 
-        # 验证 1：真人请求的静态 System Prompt 与前缀一字未改
+        # 验证 1：抽牌当轮不重复拼接 <secret_wish_hint>
+        draw_turn_text = json.dumps(draw_turn_body["messages"], ensure_ascii=False)
+        self.assertNotIn("<secret_wish_hint>", draw_turn_text)
+
+        # 验证 2：次轮静态 System Prompt 与前缀一字未改；<secret_wish_hint> 精准挂在锚定历史 user 消息末尾，最新 user 消息不含标签
         self.assertEqual(human_body["messages"][0]["role"], "system")
         self.assertEqual(human_body["messages"][0]["content"][0]["text"], "STATIC_SYS")
-        human_user_text = json.dumps(human_body["messages"][-1], ensure_ascii=False)
-        self.assertIn("<gateway_context>", human_user_text)
-        self.assertIn("<secret_wish_hint>", human_user_text)
-        self.assertIn("轻描背脊", human_user_text)
-        self.assertIn("温热香薰精油", human_user_text)
+        human_anchor_msg = next(
+            m for m in human_body["messages"]
+            if m.get("role") == "user" and anchor_user_text in json.dumps(m, ensure_ascii=False)
+        )
+        human_anchor_text = json.dumps(human_anchor_msg, ensure_ascii=False)
+        self.assertIn("<secret_wish_hint>", human_anchor_text)
+        self.assertIn("失控沉沦为底色，与她双向投入而非单向炫技", human_anchor_text)
+        self.assertIn("轻描背脊", human_anchor_text)
+        self.assertIn("温热香薰精油", human_anchor_text)
+        human_latest_text = json.dumps(human_body["messages"][-1], ensure_ascii=False)
+        self.assertIn("<gateway_context>", human_latest_text)
+        self.assertNotIn("<secret_wish_hint>", human_latest_text)
         self.assertEqual([t["function"]["name"] for t in human_body["tools"]], ["search_web", "draw_secret_cards"])
 
-        # 验证 2：自动唤醒通道不注入暗牌手牌，且顶层 tools 与主聊天保持一致以对齐前缀缓存
+        # 验证 3：自动唤醒通道不注入暗牌手牌，且顶层 tools 与主聊天保持一致以对齐前缀缓存
         cron_full_text = json.dumps(cron_body["messages"], ensure_ascii=False)
         self.assertNotIn("<secret_wish_hint>", cron_full_text)
-        self.assertNotIn("轻描背脊", cron_full_text)
-        self.assertNotIn("温热香薰精油", cron_full_text)
+        cron_anchor_msg = next(
+            m for m in cron_body["messages"]
+            if m.get("role") == "user" and anchor_user_text in json.dumps(m, ensure_ascii=False)
+        )
+        self.assertNotIn("轻描背脊", json.dumps(cron_anchor_msg, ensure_ascii=False))
+        self.assertNotIn("温热香薰精油", json.dumps(cron_anchor_msg, ensure_ascii=False))
         self.assertEqual([t["function"]["name"] for t in cron_body["tools"]], ["search_web", "draw_secret_cards"])
 
-        # 验证 3：Worker 头透传正常注入
-        hdr_user_text = json.dumps(hdr_body["messages"][-1], ensure_ascii=False)
-        self.assertIn("<secret_wish_hint>", hdr_user_text)
-        self.assertIn("温热香薰精油", hdr_user_text)
+        # 验证 4：Worker 头透传（仅靠 anchor_text_hash）也能精准挂载到历史锚定 user 消息，而非最新消息
+        hdr_anchor_msg = next(
+            m for m in hdr_body["messages"]
+            if m.get("role") == "user" and anchor_user_text in json.dumps(m, ensure_ascii=False)
+        )
+        self.assertIn("<secret_wish_hint>", json.dumps(hdr_anchor_msg, ensure_ascii=False))
+        self.assertNotIn("<secret_wish_hint>", json.dumps(hdr_body["messages"][-1], ensure_ascii=False))
+
+        # 验证 5：锚点消息滑出上下文窗口后，停止注入，绝不 fallback 到最新消息
+        self.assertNotIn("<secret_wish_hint>", json.dumps(slid_body["messages"], ensure_ascii=False))
 
     def test_heartbeat_service_hides_and_blocks_draw_secret_cards(self):
         # 1) execute_background_tool_call 拦截 draw_secret_cards
@@ -541,6 +636,146 @@ class SecretCardsTests(unittest.TestCase):
         hb_tool_names = [t["function"]["name"] for t in sent_bodies[0]["tools"]]
         self.assertEqual(hb_tool_names, ["search_web", "draw_secret_cards"])
         self.assertNotIn("<secret_wish_hint>", json.dumps(sent_bodies[0]["messages"], ensure_ascii=False))
+
+    def test_anchor_edge_cases_race_duplicate_and_manual_zero_cache_break(self):
+        import partition_engine
+
+        # 1) 落库竞态保护：传入 anchor_text_hash 但 DB 中尚未落库匹配行时，绝不回退到上一轮旧消息 id
+        class FakeRaceConn:
+            async def fetch(self, sql, *args):
+                return [{"id": 99, "content": "上一轮旧消息"}]
+
+        u1_hash = db_secret_cards.compute_anchor_text_hash("本轮刚发的新消息")
+        resolved_id, resolved_hash = asyncio.run(
+            db_secret_cards._resolve_latest_user_anchor(
+                FakeRaceConn(),
+                session_id="s1",
+                anchor_text_hash=u1_hash,
+            )
+        )
+        self.assertIsNone(resolved_id)
+        self.assertEqual(resolved_hash, u1_hash)
+
+        # 2) 重复短句防漂移：第 3 轮与第 6 轮都发了“嗯”，仅靠 hash 必须锁定 drawn_at 之前的第 3 轮，不漂移到第 6 轮
+        t_draw = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+        short_hash = db_secret_cards.compute_anchor_text_hash("嗯")
+        dup_msgs = [
+            {"id": 301, "role": "user", "content": "嗯", "created_at": t_draw - timedelta(seconds=2)},
+            {"id": 302, "role": "assistant", "content": "怎么了？", "created_at": t_draw + timedelta(seconds=5)},
+            {"id": 601, "role": "user", "content": "嗯", "created_at": t_draw + timedelta(minutes=3)},
+            {"id": 602, "role": "assistant", "content": "乖。", "created_at": t_draw + timedelta(minutes=3, seconds=5)},
+        ]
+        matched_out = {}
+        patched_msgs, hit = partition_engine.inject_secret_wish_hint_on_anchor(
+            dup_msgs,
+            "<secret_wish_hint>测试灵感</secret_wish_hint>",
+            {
+                "anchor_text_hash": short_hash,
+                "drawn_at": t_draw.isoformat(),
+            },
+            exclude_last_round=False,
+            matched_anchor_out=matched_out,
+        )
+        self.assertTrue(hit)
+        self.assertIn("<secret_wish_hint>", patched_msgs[0]["content"])
+        self.assertNotIn("<secret_wish_hint>", patched_msgs[2]["content"])
+        self.assertEqual(matched_out.get("anchor_message_id"), 301)
+
+        # 3) 空白折叠对齐：多模态换行 vs 空格算出一致的 anchor_text_hash
+        self.assertEqual(
+            db_secret_cards.compute_anchor_text_hash([{"type": "text", "text": "第一行"}, {"type": "text", "text": "第二行"}]),
+            db_secret_cards.compute_anchor_text_hash("第一行 第二行"),
+        )
+
+        # 4) 手动点单抽牌（source == "user"）零历史缓存破坏：首轮落锚在新消息 U11，历史 U10 纹丝不动；次轮 U12 时固化在历史 U11 上
+        store = FakePoolAndConn()
+        t_manual = datetime.now(timezone.utc)
+        manual_hand = {
+            "cards": [{"id": 1, "dimension": "play", "dimension_label": "玩法", "content": "轻描背脊"}],
+            "counts": {"position": 0, "play": 1, "location": 0, "prop": 0},
+            "total_count": 1,
+            "round": 5,
+            "source": "user",
+            "drawn_at": t_manual.isoformat(),
+            "expires_at": (t_manual + timedelta(hours=2)).isoformat(),
+            "expires_at_ms": int((t_manual + timedelta(hours=2)).timestamp() * 1000),
+        }
+        store.deck_state["active_hand"] = dict(manual_hand)
+        hdr_manual_b64 = base64.b64encode(json.dumps(manual_hand, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+        hist_before_u11 = [
+            {"id": 10, "role": "user", "content": "上一轮旧消息U10", "created_at": t_manual - timedelta(minutes=2)},
+            {"id": 11, "role": "assistant", "content": "上一轮回复A10", "created_at": t_manual - timedelta(minutes=1)},
+        ]
+        hist_after_u11 = hist_before_u11 + [
+            {"id": 12, "role": "user", "content": "抽完啦，来吧U11", "created_at": t_manual + timedelta(seconds=3)},
+            {"id": 13, "role": "assistant", "content": "好呀A11", "created_at": t_manual + timedelta(seconds=8)},
+        ]
+
+        captured: list[dict] = []
+
+        async def fake_post(client, url, api_key, body, **kwargs):
+            captured.append(json.loads(json.dumps(body, ensure_ascii=False)))
+            return FakeStreamResponse(
+                200,
+                {
+                    "choices": [{"message": {"role": "assistant", "content": "抱住你。"}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+                },
+            )
+
+        mock_get_msgs = AsyncMock(side_effect=[
+            (hist_before_u11, None, 0, False),
+            (hist_after_u11, None, 0, False),
+        ])
+
+        async def run_manual():
+            with patch("db.core.get_pool", new=AsyncMock(return_value=store)), \
+                 patch.object(shared, "API_KEY", "k-test"), \
+                 patch.object(shared, "DATABASE_ENABLED", True), \
+                 patch.object(shared, "MEMORY_ENABLED", False), \
+                 patch.object(shared, "CACHE_PARTITION_ENABLED", True), \
+                 patch.object(shared, "CACHE_PARTITION_X", 10), \
+                 patch.object(shared, "PARTITION_SESSION_ID", "s1"), \
+                 patch.object(shared, "get_system_prompt", new=AsyncMock(return_value="STATIC_SYS")), \
+                 patch("db.conversations.get_partition_conversation_messages", new=mock_get_msgs), \
+                 patch("db.conversations.get_session_cache_state", new=AsyncMock(return_value={"summary_parts": [], "a_start_round": 0})), \
+                 patch("db.conversations.save_session_envelope_snapshot", new=AsyncMock()), \
+                 patch("memory_pipeline.build_conversation_recall_text", new=AsyncMock(return_value=("", [], []))), \
+                 patch.object(chat_routes, "_post_chat_completion_with_429_retry", side_effect=fake_post):
+
+                # 第 11 轮：手动抽牌后发 U11（Worker 头无 anchor）
+                req_u11 = FakeRequest(
+                    body={"model": "claude-sonnet-4-5", "stream": False, "messages": [{"role": "user", "content": "抽完啦，来吧U11"}]},
+                    headers={"X-Secret-Active-Hand": hdr_manual_b64},
+                )
+                await chat_routes._chat_completions_inner(req_u11)
+
+                # 第 12 轮：发 U12（Worker 头依然无 anchor，应从 DB 合并已锁定的 U11 锚点并回填 id=12）
+                req_u12 = FakeRequest(
+                    body={"model": "claude-sonnet-4-5", "stream": False, "messages": [{"role": "user", "content": "继续呀U12"}]},
+                    headers={"X-Secret-Active-Hand": hdr_manual_b64},
+                )
+                await chat_routes._chat_completions_inner(req_u12)
+
+        asyncio.run(run_manual())
+
+        self.assertEqual(len(captured), 2)
+        u11_body, u12_body = captured
+
+        # 第 11 轮：历史 U10 纹丝不动（0 缓存破坏），<secret_wish_hint> 挂在 U11 末尾
+        u10_in_r11 = next(m for m in u11_body["messages"] if "上一轮旧消息U10" in json.dumps(m, ensure_ascii=False))
+        self.assertNotIn("<secret_wish_hint>", json.dumps(u10_in_r11, ensure_ascii=False))
+        self.assertIn("<secret_wish_hint>", json.dumps(u11_body["messages"][-1], ensure_ascii=False))
+
+        # 第 12 轮：历史 U10 依然干净，历史 U11 末尾固化挂载 <secret_wish_hint>，最新 U12 保持干净，且 DB 已回填 anchor_message_id=12
+        u10_in_r12 = next(m for m in u12_body["messages"] if "上一轮旧消息U10" in json.dumps(m, ensure_ascii=False))
+        u11_in_r12 = next(m for m in u12_body["messages"] if "抽完啦，来吧U11" in json.dumps(m, ensure_ascii=False))
+        self.assertNotIn("<secret_wish_hint>", json.dumps(u10_in_r12, ensure_ascii=False))
+        self.assertIn("<secret_wish_hint>", json.dumps(u11_in_r12, ensure_ascii=False))
+        self.assertNotIn("<secret_wish_hint>", json.dumps(u12_body["messages"][-1], ensure_ascii=False))
+        self.assertEqual(store.deck_state["active_hand"].get("anchor_message_id"), 12)
+
 
 
 if __name__ == "__main__":

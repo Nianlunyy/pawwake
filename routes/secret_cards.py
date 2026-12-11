@@ -231,6 +231,10 @@ async def api_secret_deck_ai_draw(body: dict = Body(default={})):
             count=count,
             source="ai",
             force_redraw=False,
+            anchor_message_id=payload.get("anchor_message_id"),
+            anchor_text_hash=payload.get("anchor_text_hash"),
+            anchor_text=payload.get("anchor_text"),
+            session_id=payload.get("session_id"),
         )
         return {"status": "ok", **result}
     except ValueError as exc:

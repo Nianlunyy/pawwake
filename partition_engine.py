@@ -436,20 +436,130 @@ def _combined_summary_range(parts: list) -> str:
 
 
 def build_time_injection(secret_hand_hint: str = "") -> str:
-    """构建时间注入文本（东八区），并在真人正常聊天且暗牌生效时挂载动态灵感提示。"""
+    """构建时间注入文本（东八区）；暗牌灵感已改为锚定在抽牌时的历史用户消息上，此处不再挂载。"""
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc + timedelta(hours=shared.TIMEZONE_HOURS)
     weekday_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
     weekday = weekday_names[now_local.weekday()]
     time_str = now_local.strftime("%Y年%m月%d日 %H:%M")
-    base = (
+    return (
         f"<gateway_context>当下时刻：{time_str} {weekday}"
         f"（我身畔自然流逝的现实时间，阿狸正在我面前与我交谈；涉及日期与钟点时以此为准，非阿狸发言）。</gateway_context>"
     )
+
+
+def _append_hint_to_user_content(content, hint: str):
+    """在内存中将暗牌灵感拼接到历史用户消息文本末尾，保持原有块结构与 cache_control 不变。"""
+    if not hint:
+        return content
+    if isinstance(content, str):
+        return f"{content}\n{hint}" if content else hint
+    if isinstance(content, list):
+        blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+        for idx in range(len(blocks) - 1, -1, -1):
+            b = blocks[idx]
+            if isinstance(b, dict) and b.get("type") == "text":
+                old_t = b.get("text", "")
+                b["text"] = f"{old_t}\n{hint}" if old_t else hint
+                return blocks
+        blocks.append({"type": "text", "text": hint})
+        return blocks
+    return content
+
+
+def _parse_utc_dt(raw_ts):
+    if not raw_ts:
+        return None
+    try:
+        if isinstance(raw_ts, datetime):
+            dt = raw_ts
+        else:
+            dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def is_pending_manual_secret_anchor(secret_hand_anchor: dict | None) -> bool:
+    """判断是否为前端手动点单抽牌且尚未落锚的手牌（需在抽牌后第一条新 user 消息上零缓存破坏落锚）。"""
+    if not isinstance(secret_hand_anchor, dict):
+        return False
+    return (
+        secret_hand_anchor.get("source") == "user"
+        and secret_hand_anchor.get("anchor_message_id") is None
+        and not str(secret_hand_anchor.get("anchor_text_hash") or "").strip()
+    )
+
+
+def _message_matches_secret_anchor(
+    msg: dict,
+    *,
+    anchor_message_id=None,
+    anchor_text_hash: str = "",
+    anchor_cutoff_dt: datetime | None = None,
+) -> bool:
+    if not isinstance(msg, dict) or msg.get("role") != "user" or msg.get("_virtual"):
+        return False
+    if anchor_message_id is not None and msg.get("id") is not None:
+        return str(msg.get("id")) == str(anchor_message_id)
+    if anchor_text_hash:
+        if anchor_cutoff_dt is not None:
+            msg_dt = _parse_utc_dt(msg.get("created_at"))
+            if msg_dt is not None and msg_dt > anchor_cutoff_dt + timedelta(seconds=15):
+                return False
+        from db import secret_cards as db_secret_cards
+
+        return db_secret_cards.compute_anchor_text_hash(msg.get("content")) == anchor_text_hash
+    return False
+
+
+def inject_secret_wish_hint_on_anchor(
+    msgs: list,
+    secret_hand_hint: str = "",
+    secret_hand_anchor: dict | None = None,
+    *,
+    exclude_last_round: bool = False,
+    matched_anchor_out: dict | None = None,
+) -> tuple[list, bool]:
+    """仅在内存中将 <secret_wish_hint> 定点拼接到锚定历史用户消息末尾；未命中则不注入（绝不 fallback）。"""
     hint = (secret_hand_hint or "").strip()
-    if hint:
-        return f"{base}\n{hint}"
-    return base
+    if not hint or not isinstance(secret_hand_anchor, dict) or not msgs:
+        return msgs, False
+
+    anchor_id = secret_hand_anchor.get("anchor_message_id")
+    anchor_hash = str(secret_hand_anchor.get("anchor_text_hash") or "").strip()
+    if anchor_id is None and not anchor_hash:
+        return msgs, False
+
+    anchor_cutoff_dt = _parse_utc_dt(
+        secret_hand_anchor.get("anchored_at") or secret_hand_anchor.get("drawn_at")
+    )
+
+    limit_idx = len(msgs)
+    if exclude_last_round:
+        for i in range(len(msgs) - 1, -1, -1):
+            if isinstance(msgs[i], dict) and msgs[i].get("role") == "user":
+                limit_idx = i
+                break
+
+    for idx in range(limit_idx - 1, -1, -1):
+        if _message_matches_secret_anchor(
+            msgs[idx],
+            anchor_message_id=anchor_id,
+            anchor_text_hash=anchor_hash,
+            anchor_cutoff_dt=anchor_cutoff_dt,
+        ):
+            out = list(msgs)
+            patched = dict(msgs[idx])
+            patched["content"] = _append_hint_to_user_content(patched.get("content", ""), hint)
+            out[idx] = patched
+            if matched_anchor_out is not None and anchor_id is None and msgs[idx].get("id") is not None:
+                matched_anchor_out["anchor_message_id"] = msgs[idx].get("id")
+            return out, True
+
+    return msgs, False
 
 
 def _parse_message_local_time(raw_ts):
@@ -1056,6 +1166,8 @@ async def build_partitioned_messages(
     allow_rotation: bool = True,
     temporary_tail_message: dict = None,
     secret_hand_hint: str = "",
+    secret_hand_anchor: dict = None,
+    secret_anchor_update_out: dict = None,
 ) -> list:
     """
     分区缓存模式：构建带breakpoint的messages数组。
@@ -1100,6 +1212,8 @@ async def build_partitioned_messages(
             memory_text_builder,
             temporary_tail_message=temporary_tail_message,
             secret_hand_hint=secret_hand_hint,
+            secret_hand_anchor=secret_hand_anchor,
+            secret_anchor_update_out=secret_anchor_update_out,
         )
 
     # 计算A/B区（按逻辑轮切片）
@@ -1207,9 +1321,38 @@ async def build_partitioned_messages(
         result.append({"role": "user", "content": blocks})
         result.append({"role": "assistant", "content": "好的，我已了解之前的对话内容。"})
 
+    # 定点将 <secret_wish_hint> 挂载到抽牌锚定历史 user 消息末尾（抽牌当轮不重复拼接，滑出窗口后停止注入）
+    pending_manual_anchor = bool(
+        secret_hand_hint
+        and is_pending_manual_secret_anchor(secret_hand_anchor)
+        and temporary_tail_message is None
+        and current_user_msg is not None
+    )
+    is_current_draw_turn = temporary_tail_message is None and current_user_msg is None
+    if pending_manual_anchor:
+        b_msgs_for_zone = b_msgs
+        a_msgs_for_zone = a_msgs
+    else:
+        b_msgs_for_zone, injected_in_b = inject_secret_wish_hint_on_anchor(
+            b_msgs,
+            secret_hand_hint,
+            secret_hand_anchor,
+            exclude_last_round=is_current_draw_turn,
+            matched_anchor_out=secret_anchor_update_out,
+        )
+        a_msgs_for_zone = a_msgs
+        if not injected_in_b:
+            a_msgs_for_zone, _ = inject_secret_wish_hint_on_anchor(
+                a_msgs,
+                secret_hand_hint,
+                secret_hand_anchor,
+                exclude_last_round=False,
+                matched_anchor_out=secret_anchor_update_out,
+            )
+
     # A区：剥离tool消息、tool_calls与历史proactive_event手账，合并连续assistant后打BP
     cleaned_a = _prepare_zone_messages(
-        a_msgs,
+        a_msgs_for_zone,
         drop_tool_calls=True,
         drop_empty_assistant=True,
         drop_proactive_events=True,
@@ -1224,7 +1367,7 @@ async def build_partitioned_messages(
         result.append(m)
 
     # B区：合并连续assistant与剥离内部字段，再从末尾往前打BP
-    b_cleaned = _prepare_zone_messages(b_msgs, drop_tool_calls=False, drop_empty_assistant=False)
+    b_cleaned = _prepare_zone_messages(b_msgs_for_zone, drop_tool_calls=False, drop_empty_assistant=False)
 
     for j in range(len(b_cleaned) - 1, -1, -1):
         if b_cleaned[j].get('role') != 'tool' and _apply_breakpoint(b_cleaned[j]):
@@ -1253,7 +1396,17 @@ async def build_partitioned_messages(
         if conversation_recall_text:
             parts.append(conversation_recall_text)
 
-        result.append(_assemble_current_user_message(parts, current_user_msg['content']))
+        current_content = current_user_msg['content']
+        if pending_manual_anchor:
+            from db import secret_cards as db_secret_cards
+
+            cur_hash = db_secret_cards.compute_anchor_text_hash(current_content)
+            current_content = _append_hint_to_user_content(current_content, secret_hand_hint)
+            if secret_anchor_update_out is not None and cur_hash:
+                secret_anchor_update_out["anchor_text_hash"] = cur_hash
+                secret_anchor_update_out["anchored_at"] = datetime.now(timezone.utc).isoformat()
+
+        result.append(_assemble_current_user_message(parts, current_content))
 
     bp_count = 1 + (1 if summary_parts else 0) + (1 if cleaned_a else 0) + (1 if b_msgs else 0)
     summary_total = sum(len(p) for p in summary_parts)
@@ -1274,6 +1427,8 @@ async def _build_basic_cached(
     *,
     temporary_tail_message: dict = None,
     secret_hand_hint: str = "",
+    secret_hand_anchor: dict = None,
+    secret_anchor_update_out: dict = None,
 ) -> list:
     """基础版prompt caching（历史不够分区时的降级模式）"""
     summary_parts = summary_parts or []
@@ -1296,7 +1451,24 @@ async def _build_basic_cached(
         result.append({"role": "user", "content": blocks})
         result.append({"role": "assistant", "content": "好的，我已了解之前的对话内容。"})
 
-    h_cleaned = _prepare_zone_messages(history, drop_tool_calls=False, drop_empty_assistant=False)
+    pending_manual_anchor = bool(
+        secret_hand_hint
+        and is_pending_manual_secret_anchor(secret_hand_anchor)
+        and temporary_tail_message is None
+        and current_user_msg is not None
+    )
+    is_current_draw_turn = temporary_tail_message is None and current_user_msg is None
+    if pending_manual_anchor:
+        history_for_zone = history
+    else:
+        history_for_zone, _ = inject_secret_wish_hint_on_anchor(
+            history,
+            secret_hand_hint,
+            secret_hand_anchor,
+            exclude_last_round=is_current_draw_turn,
+            matched_anchor_out=secret_anchor_update_out,
+        )
+    h_cleaned = _prepare_zone_messages(history_for_zone, drop_tool_calls=False, drop_empty_assistant=False)
 
     # 从末尾往前找第一条非tool消息打BP
     for j in range(len(h_cleaned) - 1, -1, -1):
@@ -1325,7 +1497,17 @@ async def _build_basic_cached(
         if conversation_recall_text:
             parts.append(conversation_recall_text)
 
-        result.append(_assemble_current_user_message(parts, current_user_msg['content']))
+        current_content = current_user_msg['content']
+        if pending_manual_anchor:
+            from db import secret_cards as db_secret_cards
+
+            cur_hash = db_secret_cards.compute_anchor_text_hash(current_content)
+            current_content = _append_hint_to_user_content(current_content, secret_hand_hint)
+            if secret_anchor_update_out is not None and cur_hash:
+                secret_anchor_update_out["anchor_text_hash"] = cur_hash
+                secret_anchor_update_out["anchored_at"] = datetime.now(timezone.utc).isoformat()
+
+        result.append(_assemble_current_user_message(parts, current_content))
 
     summary_total = sum(len(p) for p in summary_parts)
     bp_count = 1 + (1 if summary_parts else 0) + (1 if history else 0)

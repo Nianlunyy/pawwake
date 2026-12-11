@@ -681,22 +681,46 @@ async def _resolve_secret_hand_hint_for_chat(
     *,
     skip_conversation_log: bool,
     is_auto_wake: bool,
-) -> str:
+) -> tuple[str, dict | None]:
     if skip_conversation_log or is_auto_wake:
-        return ""
+        return "", None
     if request is not None and getattr(request, "headers", None) is not None:
         has_hdr, hdr_hand = _decode_secret_hand_header(request.headers.get("X-Secret-Active-Hand", ""))
         if has_hdr:
             if hdr_hand is None:
-                return ""
-            return db_secret_cards.format_active_hand_hint(hdr_hand)
+                return "", None
+            hand = dict(hdr_hand)
+            if (hand.get("anchor_message_id") is None or not hand.get("anchor_text_hash")) and shared.DATABASE_ENABLED:
+                try:
+                    db_state = await db_secret_cards.get_deck_state()
+                    db_hand = db_state.get("active_hand") if db_state.get("active") else None
+                    if (
+                        isinstance(db_hand, dict)
+                        and (
+                            (hand.get("drawn_at") and hand.get("drawn_at") == db_hand.get("drawn_at"))
+                            or (hand.get("round") and hand.get("round") == db_hand.get("round"))
+                        )
+                    ):
+                        if hand.get("anchor_message_id") is None and db_hand.get("anchor_message_id") is not None:
+                            hand["anchor_message_id"] = db_hand["anchor_message_id"]
+                        if not hand.get("anchor_text_hash") and db_hand.get("anchor_text_hash"):
+                            hand["anchor_text_hash"] = db_hand["anchor_text_hash"]
+                        if not hand.get("anchored_at") and db_hand.get("anchored_at"):
+                            hand["anchored_at"] = db_hand["anchored_at"]
+                except Exception:
+                    pass
+            return db_secret_cards.format_active_hand_hint(hand), hand
     if not shared.DATABASE_ENABLED:
-        return ""
+        return "", None
     try:
-        return await db_secret_cards.get_active_hand_hint()
+        state = await db_secret_cards.get_deck_state()
+        if not state.get("active") or not state.get("active_hand"):
+            return "", None
+        hand = state["active_hand"]
+        return db_secret_cards.format_active_hand_hint(hand), hand
     except Exception as exc:
         logger.debug("Resolve secret active hand hint skipped: %s", exc)
-        return ""
+        return "", None
 
 
 async def _chat_completions_inner(request: Request, pending_reminder_claims: list = None):
@@ -745,7 +769,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
 
     # ---------- 自动唤醒通道绝对隔离：屏蔽暗牌注入（保留顶层 tools 声明以对齐前缀缓存，执行层硬拦截 draw_secret_cards） ----------
     is_auto_wake = _is_auto_wake_request(request, body)
-    secret_hand_hint = await _resolve_secret_hand_hint_for_chat(
+    secret_hand_hint, secret_hand_anchor = await _resolve_secret_hand_hint_for_chat(
         request,
         skip_conversation_log=skip_conversation_log,
         is_auto_wake=is_auto_wake,
@@ -820,6 +844,8 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
 
             for m in (db_history or []):
                 msg = db_conversations.db_row_to_message(m)
+                if m.get('id') is not None:
+                    msg['id'] = m.get('id')
                 msg['created_at'] = m.get('created_at')  # 保留时间戳供分区时间窗口判断
                 if m.get('message_type') and m.get('message_type') != 'normal':
                     msg['message_type'] = m.get('message_type')
@@ -959,6 +985,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                     diag_out=recall_diag,
                 )
 
+            secret_anchor_update = {}
             messages = await partition_engine.build_partitioned_messages(
                 session_id,
                 all_msgs,
@@ -967,7 +994,16 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                 conversation_recall_text,
                 build_session_memory_text,
                 secret_hand_hint=secret_hand_hint,
+                secret_hand_anchor=secret_hand_anchor,
+                secret_anchor_update_out=secret_anchor_update,
             )
+            if secret_anchor_update and shared.DATABASE_ENABLED:
+                await db_secret_cards.persist_active_hand_anchor(
+                    hand_snapshot=secret_hand_anchor,
+                    anchor_message_id=secret_anchor_update.get("anchor_message_id"),
+                    anchor_text_hash=secret_anchor_update.get("anchor_text_hash"),
+                    anchored_at=secret_anchor_update.get("anchored_at"),
+                )
             if user_message and (shared.memory_injection_enabled() or shared.CONVERSATION_RECALL_ENABLED):
                 if "gate" not in recall_diag:
                     recall_diag["gate"] = (
@@ -1012,14 +1048,40 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                 else:
                     messages.insert(0, {"role": "system", "content": enhanced_prompt})
 
-        if secret_hand_hint:
-            for i in range(len(messages) - 1, -1, -1):
-                if isinstance(messages[i], dict) and messages[i].get("role") == "user":
-                    messages[i] = partition_engine._assemble_current_user_message(
-                        [partition_engine.build_time_injection(secret_hand_hint)],
-                        messages[i].get("content", ""),
-                    )
-                    break
+        if secret_hand_hint and secret_hand_anchor:
+            secret_anchor_update = {}
+            if (
+                partition_engine.is_pending_manual_secret_anchor(secret_hand_anchor)
+                and messages
+                and isinstance(messages[-1], dict)
+                and messages[-1].get("role") == "user"
+            ):
+                cur_msg = dict(messages[-1])
+                cur_hash = db_secret_cards.compute_anchor_text_hash(cur_msg.get("content", ""))
+                cur_msg["content"] = partition_engine._append_hint_to_user_content(
+                    cur_msg.get("content", ""),
+                    secret_hand_hint,
+                )
+                messages = list(messages)
+                messages[-1] = cur_msg
+                if cur_hash:
+                    secret_anchor_update["anchor_text_hash"] = cur_hash
+                    secret_anchor_update["anchored_at"] = datetime.now(timezone.utc).isoformat()
+            else:
+                messages, _ = partition_engine.inject_secret_wish_hint_on_anchor(
+                    messages,
+                    secret_hand_hint,
+                    secret_hand_anchor,
+                    exclude_last_round=True,
+                    matched_anchor_out=secret_anchor_update,
+                )
+            if secret_anchor_update and shared.DATABASE_ENABLED:
+                await db_secret_cards.persist_active_hand_anchor(
+                    hand_snapshot=secret_hand_anchor,
+                    anchor_message_id=secret_anchor_update.get("anchor_message_id"),
+                    anchor_text_hash=secret_anchor_update.get("anchor_text_hash"),
+                    anchored_at=secret_anchor_update.get("anchored_at"),
+                )
 
         body["messages"] = messages
 

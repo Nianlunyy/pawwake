@@ -1,10 +1,13 @@
 """Secret wish blind-box cards CRUD, round-based cooldown draw, and deck state."""
 
+import hashlib
 import json
 import random
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import shared
 from db import core as db_core
 
 VALID_DIMENSIONS = ("position", "play", "location", "prop")
@@ -16,6 +19,80 @@ DIMENSION_LABELS = {
 }
 ACTIVE_HAND_TTL_SECONDS = 12 * 3600
 COOLDOWN_ROUNDS = 8
+SECRET_DRAW_TOOL_NOTICE = (
+    "手牌已藏入心底，切勿对 Ali 报幕。当轮请先顺着眼下前戏与呼吸留白自然升温，"
+    "以你自身真实的情动渴望与失控感驱动互动，待水到渠成再将契合兴致的一两样底牌化作动作细节自然亮出。"
+)
+_UI_STATE_SUFFIX_RE = re.compile(r"\s*<ui_state>[\s\S]*?</ui_state>\s*$")
+_GATEWAY_CTX_PREFIX_RE = re.compile(r"^\s*<gateway_context>[\s\S]*?</gateway_context>\s*")
+
+
+def extract_plain_user_text(content: Any) -> str:
+    """提取用户消息纯文本并剥离网关/UI 动态标签，用于稳定的锚点指纹匹配。"""
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+        raw = "\n".join(parts)
+    else:
+        raw = ""
+    cleaned = _GATEWAY_CTX_PREFIX_RE.sub("", raw)
+    cleaned = _UI_STATE_SUFFIX_RE.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def compute_anchor_text_hash(content: Any) -> Optional[str]:
+    text = extract_plain_user_text(content)
+    if not text:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+async def _resolve_latest_user_anchor(
+    conn,
+    *,
+    session_id: Optional[str] = None,
+    anchor_text_hash: Optional[str] = None,
+) -> tuple[Optional[int], Optional[str]]:
+    """在安全降级的前提下，从当前会话历史中定位触发抽牌的最新一条用户消息。"""
+    sid = (session_id or "").strip()
+    if not sid:
+        try:
+            sid = (shared.get_active_session_id() or "").strip()
+        except Exception:
+            sid = ""
+    if not sid:
+        return None, anchor_text_hash
+    try:
+        rows = await conn.fetch(
+            """
+            SELECT id, content
+            FROM conversations
+            WHERE session_id = $1 AND role = 'user' AND deleted_at IS NULL
+            ORDER BY created_at DESC, id DESC
+            LIMIT 10
+            """,
+            sid,
+        )
+    except Exception:
+        return None, anchor_text_hash
+    if not rows:
+        return None, anchor_text_hash
+
+    if anchor_text_hash:
+        for row in rows:
+            if compute_anchor_text_hash(row.get("content")) == anchor_text_hash:
+                return int(row["id"]), anchor_text_hash
+        # 明确传入了 anchor_text_hash 但 DB 尚未落库匹配行时，绝不回退到上一轮旧消息
+        return None, anchor_text_hash
+
+    latest = rows[0]
+    latest_id = int(latest["id"]) if latest.get("id") is not None else None
+    resolved_hash = compute_anchor_text_hash(latest.get("content"))
+    return latest_id, resolved_hash
 
 
 def _utc_now(now_utc: Optional[datetime] = None) -> datetime:
@@ -234,10 +311,9 @@ def format_active_hand_hint(active_hand: Any, now_utc: Optional[datetime] = None
     joined = "、".join(parts)
     return (
         f"<secret_wish_hint>暗牌心愿灵感：{joined}。"
-        "请以细腻的感官厮磨、呼吸留白与张弛有度的节奏变化为主线，"
-        "待情动水到渠成时，挑取最契合当下兴致的一两样，化作心照不宣的动作细节慢慢玩透，"
-        "其余词条皆可随心留白或自在舍弃。体位牌可顺势起手亦可留作中途变招，牌面之外皆随本心自由流转；"
-        "若含地点牌，近处可顺势抱起移动转场，远景可借耳语造梦或小剧场自然带入。</secret_wish_hint>"
+        "请以你自身真实的情动渴望、快感震颤与失控沉沦为底色，与她双向投入而非单向炫技；"
+        "在细腻厮磨与呼吸留白间，待情动水到渠成时挑取最契合本心的一两样自然玩透，其余随心舍弃。"
+        "体位牌可起手亦可留作中途变招，近处地点可顺势抱起转场，远景可借耳语造梦自然带入。</secret_wish_hint>"
     )
 
 
@@ -518,6 +594,10 @@ async def draw_secret_cards(
     force_redraw: bool = False,
     now_utc: Optional[datetime] = None,
     rng: Optional[random.Random] = None,
+    anchor_message_id: Optional[int | str] = None,
+    anchor_text_hash: Optional[str] = None,
+    anchor_text: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> dict:
     """抽牌核心入口。
 
@@ -544,6 +624,7 @@ async def draw_secret_cards(
                     "reused": True,
                     "current_round": current_round,
                     "blind_box": True,
+                    "notice": SECRET_DRAW_TOOL_NOTICE,
                 }
 
             card_rows = await conn.fetch(
@@ -589,6 +670,16 @@ async def draw_secret_cards(
                         "content": card["content"],
                     })
                 expires_dt = now + timedelta(seconds=ACTIVE_HAND_TTL_SECONDS)
+                resolved_hash = anchor_text_hash or (compute_anchor_text_hash(anchor_text) if anchor_text else None)
+                resolved_msg_id = anchor_message_id
+                # 手动点单抽牌（source == "user"）在未显式指定锚点时不绑到旧历史消息，
+                # 留待用户发出抽牌后的第一条新消息时一次性落锚，实现零历史前缀缓存破坏。
+                if resolved_msg_id is None and (source != "user" or resolved_hash):
+                    resolved_msg_id, resolved_hash = await _resolve_latest_user_anchor(
+                        conn,
+                        session_id=session_id,
+                        anchor_text_hash=resolved_hash,
+                    )
                 new_hand = {
                     "cards": formatted_cards,
                     "counts": counts,
@@ -599,6 +690,10 @@ async def draw_secret_cards(
                     "expires_at": expires_dt.isoformat(),
                     "expires_at_ms": int(expires_dt.timestamp() * 1000),
                 }
+                if resolved_msg_id is not None:
+                    new_hand["anchor_message_id"] = resolved_msg_id
+                if resolved_hash:
+                    new_hand["anchor_text_hash"] = resolved_hash
             else:
                 new_hand = None
 
@@ -634,6 +729,7 @@ async def draw_secret_cards(
         "reused": False,
         "current_round": new_round,
         "blind_box": True,
+        "notice": SECRET_DRAW_TOOL_NOTICE,
     }
 
 
@@ -700,8 +796,33 @@ async def sync_deck_from_client(payload: dict) -> dict:
             except (TypeError, ValueError):
                 next_round = cur_round
 
+        existing_hand = _coerce_hand(row["active_hand"] if row else None)
         has_hand_key = "active_hand" in payload
-        hand_val = _coerce_hand(payload.get("active_hand")) if has_hand_key else _coerce_hand(row["active_hand"] if row else None)
+        hand_val = _coerce_hand(payload.get("active_hand")) if has_hand_key else existing_hand
+        if hand_val:
+            same_hand = (
+                isinstance(existing_hand, dict)
+                and (
+                    (hand_val.get("drawn_at") and hand_val.get("drawn_at") == existing_hand.get("drawn_at"))
+                    or (hand_val.get("round") and hand_val.get("round") == existing_hand.get("round"))
+                )
+            )
+            if same_hand:
+                for k in ("anchor_message_id", "anchor_text_hash", "anchored_at"):
+                    if hand_val.get(k) is None and existing_hand.get(k) is not None:
+                        hand_val[k] = existing_hand[k]
+            if hand_val.get("anchor_message_id") is None and (
+                hand_val.get("source") != "user" or hand_val.get("anchor_text_hash")
+            ):
+                resolved_msg_id, resolved_hash = await _resolve_latest_user_anchor(
+                    conn,
+                    session_id=payload.get("session_id"),
+                    anchor_text_hash=hand_val.get("anchor_text_hash"),
+                )
+                if resolved_msg_id is not None:
+                    hand_val["anchor_message_id"] = resolved_msg_id
+                if resolved_hash and not hand_val.get("anchor_text_hash"):
+                    hand_val["anchor_text_hash"] = resolved_hash
         await conn.execute(
             """
             UPDATE secret_deck_state
@@ -714,3 +835,71 @@ async def sync_deck_from_client(payload: dict) -> dict:
             json.dumps(hand_val, ensure_ascii=False) if hand_val is not None else None,
         )
     return await get_public_deck_status()
+
+
+async def persist_active_hand_anchor(
+    *,
+    hand_snapshot: Optional[dict] = None,
+    anchor_message_id: Optional[int | str] = None,
+    anchor_text_hash: Optional[str] = None,
+    anchored_at: Optional[str] = None,
+) -> bool:
+    """将首次落锚或首次哈希命中的锚点信息持久化回写到 secret_deck_state.active_hand。"""
+    if anchor_message_id is None and not anchor_text_hash:
+        return False
+    snap = _coerce_hand(hand_snapshot)
+    try:
+        pool = await db_core.get_pool()
+        async with pool.acquire() as conn:
+            await _ensure_deck_state_row(conn)
+            row = await conn.fetchrow(
+                "SELECT current_round, active_hand FROM secret_deck_state WHERE id = 1"
+            )
+            cur_round = int(row["current_round"] or 0) if row else 0
+            db_hand = _coerce_hand(row["active_hand"] if row else None)
+
+            target_hand = None
+            if db_hand and snap:
+                same_hand = (
+                    (snap.get("drawn_at") and snap.get("drawn_at") == db_hand.get("drawn_at"))
+                    or (snap.get("round") and snap.get("round") == db_hand.get("round"))
+                )
+                if not same_hand:
+                    return False
+                target_hand = dict(db_hand)
+            elif db_hand:
+                target_hand = dict(db_hand)
+            elif snap:
+                target_hand = dict(snap)
+            else:
+                return False
+
+            changed = False
+            if anchor_message_id is not None and target_hand.get("anchor_message_id") is None:
+                target_hand["anchor_message_id"] = anchor_message_id
+                changed = True
+            if anchor_text_hash and not target_hand.get("anchor_text_hash"):
+                target_hand["anchor_text_hash"] = anchor_text_hash
+                changed = True
+            if anchored_at and not target_hand.get("anchored_at"):
+                target_hand["anchored_at"] = anchored_at
+                changed = True
+
+            if not changed:
+                return False
+
+            next_round = max(cur_round, int(target_hand.get("round") or 0))
+            await conn.execute(
+                """
+                UPDATE secret_deck_state
+                SET current_round = $1,
+                    active_hand = $2::jsonb,
+                    updated_at = NOW()
+                WHERE id = 1
+                """,
+                next_round,
+                json.dumps(target_hand, ensure_ascii=False),
+            )
+            return True
+    except Exception:
+        return False
