@@ -202,7 +202,7 @@ async def add_memory(
     }
 
 
-async def read_memory_source(memory_id: int, window: int = 1) -> dict:
+async def read_memory_source(memory_id: int, window: int = 3) -> dict:
     _require_memory_enabled()
     memory_id = _memory_id(memory_id)
     if isinstance(window, bool) or not isinstance(window, int) or not 0 <= window <= 3:

@@ -1,7 +1,11 @@
 """Tests for upstream Pawwake 4.3.0 merge (event IDs, superseded revisions, slim read_memory_source)."""
 
 import asyncio
+import inspect
 import json
+import os
+import subprocess
+import sys
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -166,11 +170,32 @@ class TestSlimReadMemorySource(unittest.TestCase):
 
 
 class TestReadMemorySourceGating(unittest.TestCase):
-    def test_disabled_by_default_in_mcp_and_agy_bridge(self):
-        self.assertFalse(shared.READ_MEMORY_SOURCE_ENABLED)
-        self.assertNotIn("read_memory_source", agy_bridge.PAWWAKE_MCP_TOOLS)
-        tool_names = [t.name for t in asyncio.run(mcp_server.server.list_tools())]
-        self.assertNotIn("read_memory_source", tool_names)
+    def test_default_window_is_three(self):
+        self.assertEqual(inspect.signature(mcp_server.read_memory_source).parameters["window"].default, 3)
+        self.assertEqual(inspect.signature(db_memories.read_memory_source).parameters["window"].default, 3)
+
+    def test_enabled_by_default_when_memory_enabled(self):
+        env = dict(os.environ, MEMORY_ENABLED="true", DATABASE_ENABLED="true")
+        env.pop("READ_MEMORY_SOURCE_ENABLED", None)
+        out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import asyncio, json, shared, agy_bridge, mcp_server; "
+                    "tools = [t.name for t in asyncio.run(mcp_server.server.list_tools())]; "
+                    "print(json.dumps({'flag': shared.READ_MEMORY_SOURCE_ENABLED, "
+                    "'agy': 'read_memory_source' in agy_bridge.PAWWAKE_MCP_TOOLS, "
+                    "'mcp': 'read_memory_source' in tools}))"
+                ),
+            ],
+            env=env,
+            text=True,
+        )
+        data = json.loads(out.strip().splitlines()[-1])
+        self.assertTrue(data["flag"])
+        self.assertTrue(data["agy"])
+        self.assertTrue(data["mcp"])
 
 
 class TestUpdateLastAssistantMessage(unittest.TestCase):

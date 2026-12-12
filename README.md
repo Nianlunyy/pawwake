@@ -136,7 +136,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 | `MAX_MEMORIES_INJECT` | 每次注入的最大记忆条数，`0` 禁用自动注入 | `15` |
 | `MEMORY_SEEN_TTL_HOURS` | 分区模式按 `memories.id` 去重的小时数；成功响应后标记，`0` 关闭 | `6` |
 | `MEMORY_SOURCE_DEDUPE_ENABLED` | 原文完整覆盖提取证据时跳过对应的一层碎片记忆 | `false` |
-| `READ_MEMORY_SOURCE_ENABLED` | 暴露精简版 `read_memory_source` MCP 工具（按记忆 ID 查证来源原文） | `false` |
+| `READ_MEMORY_SOURCE_ENABLED` | 暴露精简版 `read_memory_source` MCP 工具（按记忆 ID 查证来源原文，默认前后 3 条） | `true` |
 | `MIN_SCORE_THRESHOLD` | 记忆搜索最低分数阈值，低于此分数的记忆不注入（0=不过滤） | `0.15` |
 | `MEMORY_EXTRACT_INTERVAL` | 记忆提取间隔（0=禁用/1=每轮/N=每 N 轮；N 越大调用越少） | `1` |
 | `TIMEZONE_HOURS` | 时区偏移（小时），用于记忆注入时的日期显示 | `8`（UTC+8） |

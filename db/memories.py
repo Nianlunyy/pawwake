@@ -674,7 +674,7 @@ async def get_memories_by_ids(memory_ids: list[int]) -> list[dict]:
     return [by_id[mid] for mid in ordered_ids if mid in by_id]
 
 
-async def read_memory_source(memory_id: int, window: int = 1, max_sources: int = 3):
+async def read_memory_source(memory_id: int, window: int = 3, max_sources: int = 3):
     """按稳定 event_id 读取一条记忆的直接证据及前后文（只看 user/assistant 并对超长消息截断）。"""
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
