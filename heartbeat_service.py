@@ -306,7 +306,7 @@ def is_quiet_hours(now_local: datetime, start_str: str, end_str: str) -> bool:
 
 def classify_user_context_multiplier(last_user_content: str) -> tuple[float, str]:
     """根据用户最后一句收尾语境返回动态冷却倍率。"""
-    clean = partition_engine.strip_ui_state_suffix(last_user_content or "").strip()
+    clean = partition_engine.strip_client_user_metadata(last_user_content or "").strip()
     if not clean:
         return 1.0, "default"
     if any(kw in clean for kw in _CLOSING_KEYWORDS):

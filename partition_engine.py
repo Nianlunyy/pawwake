@@ -101,6 +101,9 @@ INTERACTIVE_UI_BLOCK_RE = re.compile(
 INTERACTIVE_UI_COMMENT_TITLE_RE = re.compile(r"<!--\s*title\s*:\s*(.+?)\s*-->", re.IGNORECASE)
 INTERACTIVE_UI_TAG_TITLE_RE = re.compile(r"<title[^>]*>([^<]{1,80})</title>", re.IGNORECASE)
 UI_STATE_SUFFIX_RE = re.compile(r"\n*\[ui-state\s+#\d+(?::\s*[\s\S]*?)?\]\s*$")
+MESSAGE_QUOTE_PREFIX_RE = re.compile(
+    r"^\[阿狸提到了(?:我|自己)(?:\s+[^\n\]]{1,40}|之前)?\s*说过的一段话：「[\s\S]*?」\]\s*"
+)
 
 
 def _match_interactive_code(match) -> str:
@@ -138,6 +141,20 @@ def strip_ui_state_suffix(text: str) -> str:
     if not text or not isinstance(text, str):
         return text
     return UI_STATE_SUFFIX_RE.sub("", text)
+
+
+def strip_message_quote_prefix(text: str) -> str:
+    """剥离用户消息开头的 [阿狸提到了我/自己 ... 说过的一段话：「...」] 引用前缀。"""
+    if not text or not isinstance(text, str):
+        return text
+    return MESSAGE_QUOTE_PREFIX_RE.sub("", text)
+
+
+def strip_client_user_metadata(text: str) -> str:
+    """统一剥离客户端附带在用户消息上的非正文元数据（引用前缀 + ui-state 后缀），用于记忆检索/提取与门控。"""
+    if not text or not isinstance(text, str):
+        return text
+    return strip_ui_state_suffix(strip_message_quote_prefix(text))
 
 
 def _transform_message_text_content(content, transform):
@@ -262,7 +279,7 @@ def sanitize_messages_for_memory(messages: list) -> list:
         role = msg.get("role")
         content = msg.get("content", "")
         if role == "user":
-            new_content, changed = _transform_message_text_content(content, strip_ui_state_suffix)
+            new_content, changed = _transform_message_text_content(content, strip_client_user_metadata)
         elif role == "assistant":
             new_content, changed = _transform_message_text_content(content, fold_all_interactive_ui_blocks)
         else:

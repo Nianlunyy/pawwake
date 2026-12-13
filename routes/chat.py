@@ -943,7 +943,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             pinned_prefix_text=pinned_prefix_text,
         )
         try:
-            clean_user_query = partition_engine.strip_ui_state_suffix(user_message)
+            clean_user_query = partition_engine.strip_client_user_metadata(user_message)
             dynamic_budget = shared.DYNAMIC_INJECTION_BUDGET_CHARS
             recall_diag = {
                 "req_id": req_id,
@@ -974,7 +974,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
 
             async def build_session_memory_text(message: str):
                 return await memory_pipeline.build_memory_text(
-                    partition_engine.strip_ui_state_suffix(message),
+                    partition_engine.strip_client_user_metadata(message),
                     session_id,
                     pending_memory_ids,
                     pending_reminder_claims,
@@ -1031,7 +1031,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
         if not skip_conversation_log and (resolved_system_prompt or (shared.MEMORY_ENABLED and user_message)):
             if shared.MEMORY_ENABLED and user_message:
                 enhanced_prompt = await memory_pipeline.build_system_prompt_with_memories(
-                    partition_engine.strip_ui_state_suffix(user_message),
+                    partition_engine.strip_client_user_metadata(user_message),
                     resolved_system_prompt,
                     pending_reminder_claims,
                 )
