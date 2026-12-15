@@ -8,6 +8,7 @@ v2.3 改进：提取时注入已有记忆，让模型对比后只提取全新信
 """
 
 import os
+import re
 import json
 import time
 import httpx
@@ -272,10 +273,28 @@ def _is_text_block(item) -> bool:
     return False
 
 
+_GENERATED_MEDIA_MD_RE = re.compile(
+    r"!\[([^\]]*)\]\((?:https?://[^/\s)]+)?/api/media/(?:gen|upload|voice)/[^)\s]+\)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_generated_media_markdown(text: str) -> str:
+    """将正文中的站内生图/媒体链接清洗为自然语义占位，避免随机路径污染长期记忆。"""
+    if not text or "/api/media/" not in text:
+        return text
+
+    def _replace(match: re.Match) -> str:
+        alt = (match.group(1) or "").strip()
+        return f"[绘制的画面：{alt}]" if alt else "[绘制的画面]"
+
+    return _GENERATED_MEDIA_MD_RE.sub(_replace, text)
+
+
 def _content_to_text(content) -> str:
-    """将消息 content 转换为纯文本，多模态数组中的图片块替换为 '[图片]'。"""
+    """将消息 content 转换为纯文本，多模态数组中的图片块替换为 '[图片]'，站内生图链接归一化为语义描述。"""
     if isinstance(content, str):
-        return content
+        return _sanitize_generated_media_markdown(content)
     if isinstance(content, list):
         parts = []
         for item in content:
@@ -283,11 +302,11 @@ def _content_to_text(content) -> str:
                 if _is_text_block(item):
                     text = item.get("text")
                     if text is not None:
-                        parts.append(str(text))
+                        parts.append(_sanitize_generated_media_markdown(str(text)))
                 elif _is_image_block(item):
                     parts.append("[图片]")
             elif isinstance(item, str):
-                parts.append(item)
+                parts.append(_sanitize_generated_media_markdown(item))
         return "\n".join(parts)
     return ""
 

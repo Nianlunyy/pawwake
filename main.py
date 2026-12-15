@@ -41,7 +41,12 @@ from routes.heartbeat import router as heartbeat_router
 from routes.secret_cards import router as secret_cards_router
 from routes.deliveries import router as deliveries_router
 from routes.agy_box import router as agy_box_router
-from mcp_server import http_app as mcp_http_app, server as mcp_server
+from mcp_server import (
+    http_app as mcp_http_app,
+    internal_http_app as mcp_internal_http_app,
+    internal_server as mcp_internal_server,
+    server as mcp_server,
+)
 
 # ============================================================
 # 应用生命周期管理
@@ -180,21 +185,27 @@ async def gateway_lifespan(app: FastAPI):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with mcp_server.session_manager.run():
-        async with gateway_lifespan(app):
-            yield
+        async with mcp_internal_server.session_manager.run():
+            async with gateway_lifespan(app):
+                yield
 
 
 
 app = FastAPI(title="Pawwake", version="4.3.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 app.mount("/mcp", mcp_http_app, name="mcp")
+app.mount("/mcp-internal", mcp_internal_http_app, name="mcp_internal")
 
 
 async def normalize_mcp_path(request, call_next):
-    """Serve /mcp directly so auth headers never cross a redirect."""
-    if request.scope.get("path") == "/mcp":
+    """Serve /mcp and /mcp-internal directly so auth headers never cross a redirect."""
+    req_path = request.scope.get("path")
+    if req_path == "/mcp":
         request.scope["path"] = "/mcp/"
         request.scope["raw_path"] = b"/mcp/"
+    elif req_path == "/mcp-internal":
+        request.scope["path"] = "/mcp-internal/"
+        request.scope["raw_path"] = b"/mcp-internal/"
     return await call_next(request)
 
 

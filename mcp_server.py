@@ -1,8 +1,10 @@
 """Official MCP transport for Pawwake memory tools."""
 
+import json
 import os
 from datetime import date, datetime
 
+import httpx
 from mcp.server.mcpserver import MCPServer
 
 import shared
@@ -19,6 +21,13 @@ server = MCPServer(
     "Pawwake",
     title="Pawwake Memory",
     description="Search and manage Pawwake memories.",
+    version="4.3.0",
+)
+
+internal_server = MCPServer(
+    "PawwakeInternal",
+    title="Pawwake Internal Tools",
+    description="Internal Pawwake tools for Cuplivo & AGY bridge (excludes official-client-only handoff/summary tools).",
     version="4.3.0",
 )
 
@@ -788,6 +797,180 @@ async def deliver_to_frontend(
 
 
 http_app = server.streamable_http_app(
+    streamable_http_path="/",
+    stateless_http=True,
+    json_response=True,
+    host="0.0.0.0",
+)
+
+
+# ============================================================
+# 自家客户端 & AGY 桥接专用端点 (/mcp-internal)
+# - 保留全部记忆管理与运维工具 + 小红书三件套
+# - 剔除官端专属工具（deliver_to_frontend、get_memory_summary）
+# - 新增薄壳转发至 Cuplivo Worker (/api/heartbeat/tool-exec)：
+#   search_web、fetch_url、generate_image（共缓存、防 429、不污染官端）
+# ============================================================
+
+_INTERNAL_SHARED_TOOLS = (
+    (add_memory, "添加一条 Pawwake 记忆。记忆默认进入碎片层且不会自动设为常驻；如需常驻，请再调用 pin_memory。如为主对话 AI 亲笔记录的重要第一人称感受或珍贵时刻，可传 is_protected=true 开启保护位。"),
+    (search_memories, "搜索活跃 Pawwake 记忆，返回本次实际使用的搜索模式。catalog 默认 false 返回完整正文；传 catalog=true 返回轻量目录，随后可用 get_memory 按 ID 拉取全文。"),
+    (list_recent_memories, "列出最近记忆。默认只列活跃记忆；include_archived=true 时也列出已归档记忆。catalog 默认 false 返回完整正文；传 catalog=true 返回轻量目录。"),
+    (get_memory, "按 memory_id（单条）或 memory_ids（批量 ID 列表，最多 50 条）精确读取记忆完整正文（不截断）。"),
+    (update_memory, "更新一条 Pawwake 记忆的正文、重要度、标题、层级或亲笔保护位。"),
+    (delete_memory, "删除一条 Pawwake 记忆（可恢复的软删除，可用 restore_memory 恢复）。"),
+    (restore_memory, "恢复一条已归档记忆。"),
+    (pin_memory, "将一条记忆设为常驻（活跃常驻正文总计最多 4000 字）。"),
+    (unpin_memory, "取消一条记忆的常驻标记。"),
+    (recall_conversation_snippets, "根据关键词或语义在历史对话记录中检索相关的原始对话片段。"),
+    (read_xiaohongshu_note, "读取阿狸分享的小红书笔记内容（支持 xhslink 短链、xiaohongshu.com 链接或分享文案），返回标题、作者、标签与正文摘录。"),
+    (browse_xiaohongshu, "逛一逛小红书：不传 keyword 时看首页推荐流，传 keyword 时按关键词搜索笔记（sort 可选 general/time/hot）。"),
+    (get_xiaohongshu_user_notes, "查看指定小红书主页的最新笔记列表（支持主页链接、xhslink 短链或 user_id）。"),
+)
+
+for _fn, _desc in _INTERNAL_SHARED_TOOLS:
+    internal_server.tool(description=_desc)(_fn)
+
+if shared.READ_MEMORY_SOURCE_ENABLED:
+    internal_server.tool(
+        description="按 memory_id 查看该条记忆在原始对话里的前后文语境。"
+    )(read_memory_source)
+
+
+def _resolve_cuplivo_origin() -> str:
+    runtime_origin = str(getattr(shared, "CUPLIVO_ORIGIN", "") or "").strip().rstrip("/")
+    if runtime_origin:
+        return runtime_origin
+    return os.getenv("CUPLIVO_ORIGIN", "").strip().rstrip("/")
+
+
+async def _forward_to_cuplivo_worker(
+    tool_name: str,
+    arguments: dict,
+    *,
+    timeout: float = 45.0,
+    fallback_notice: str = "",
+) -> dict:
+    """薄壳转发工具调用至 Cuplivo Worker (/api/heartbeat/tool-exec)，复用 Worker 缓存与 429 容灾。"""
+    origin = _resolve_cuplivo_origin()
+    if not origin:
+        return {
+            "error": "未配置 CUPLIVO_ORIGIN，无法转发工具请求",
+            "notice": fallback_notice or "当前小工具暂时连不上，请用你平时的语气自然地告诉阿狸稍后再试。",
+        }
+
+    exec_url = f"{origin}/api/heartbeat/tool-exec"
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if shared.GATEWAY_SECRET:
+        headers["X-Gateway-Key"] = shared.GATEWAY_SECRET
+    cf_id = os.getenv("CF_ACCESS_CLIENT_ID", "").strip()
+    cf_secret = os.getenv("CF_ACCESS_CLIENT_SECRET", "").strip()
+    if cf_id and cf_secret:
+        headers["CF-Access-Client-Id"] = cf_id
+        headers["CF-Access-Client-Secret"] = cf_secret
+
+    payload = {
+        "tool_name": tool_name,
+        "arguments": arguments or {},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=max(5.0, float(timeout)), follow_redirects=False) as client:
+            resp = await client.post(exec_url, headers=headers, json=payload)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            return {
+                "error": f"工具网关被重定向拦截 HTTP {resp.status_code}",
+                "notice": fallback_notice or "小工具暂时被网络拦住了，请用你自己的语气自然地告诉阿狸。",
+            }
+        if resp.status_code != 200:
+            return {
+                "error": f"工具执行失败 HTTP {resp.status_code}: {resp.text[:240]}",
+                "notice": fallback_notice or "小工具暂时出了点小状况，请用你自己的语气自然地告诉阿狸。",
+            }
+        data = resp.json()
+        raw_text = data.get("result_text") if isinstance(data, dict) else None
+        if isinstance(raw_text, str):
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+            return {"result": raw_text}
+        return data if isinstance(data, dict) else {"result": str(data)}
+    except Exception as exc:
+        return {
+            "error": f"工具转发异常: {exc}",
+            "notice": fallback_notice or "网络稍微卡了一下，请用你平时的语气自然地告诉阿狸。",
+        }
+
+
+@internal_server.tool(
+    description=(
+        "实时联网搜索工具。当阿狸聊到近期新闻、最新动态、价格参数或需要确认的外部事实时使用；"
+        "日常闲聊与情感陪伴无需调用。查完后请完全保持你自己的语气自然地和阿狸聊天，"
+        "不要像搜索引擎一样生硬罗列。如果某条结果摘要不够详细，可以接着对它的 url 调用 fetch_url。"
+    )
+)
+async def search_web(query: str) -> dict:
+    clean_query = str(query or "").strip()
+    if not clean_query:
+        return {"error": "query 不能为空"}
+    return await _forward_to_cuplivo_worker(
+        "search_web",
+        {"query": clean_query},
+        timeout=30.0,
+        fallback_notice="搜索请求遇到了点网络小状况，请用你自己的语气自然地告诉阿狸，不用报生硬的技术错误。",
+    )
+
+
+@internal_server.tool(
+    description=(
+        "点开并阅读网页内容。当阿狸给你发了链接想让你看，或者你在搜索后觉得某条结果的摘要不够、想点进去看全文时使用。"
+        "只打开对话里已经出现过的链接，需要登录或付费墙的页面无法打开。"
+        "长网页支持分段续读（传入 next_start_index 给 start_index）。"
+        "读完后请保持你自己的语气自然地和阿狸聊天分享，不要变成冷冰冰的网页摘要汇报。"
+    )
+)
+async def fetch_url(url: str, start_index: int = 0) -> dict:
+    clean_url = str(url or "").strip()
+    if not clean_url:
+        return {"error": "url 不能为空"}
+    safe_start = max(0, int(start_index or 0))
+    return await _forward_to_cuplivo_worker(
+        "fetch_url",
+        {"url": clean_url, "start_index": safe_start},
+        timeout=35.0,
+        fallback_notice="这个链接暂时打不开，请用你平时的语气自然地告诉阿狸没法直接看到里面的内容，不要生硬播报报错信息。",
+    )
+
+
+@internal_server.tool(
+    description=(
+        "亲手画一张图片送给阿狸。当阿狸想看某幅画面、让你画点什么，或者你想用一张小画或场景图呼应此刻陪伴氛围时使用。\n\n"
+        "注意事项：\n"
+        "- 日常闲聊不需要强行配图；每次只画 1 张，不要在一轮里连续堆叠多张。\n"
+        "- prompt 请细致描绘画面主体、情绪氛围、光线色调与构图细节（英文或详尽中文都可以）。\n"
+        "- 画好后会返回一个站内图片链接 image_url。收到后请在回复里用 Markdown 图片语法 ![画面简短描述](image_url) "
+        "自然地把画递给阿狸，并顺着当下的心情聊几句；不要冷冰冰地报参数，也不要机械地说“已为您生成图片”。"
+    )
+)
+async def generate_image(prompt: str, aspect_ratio: str = "") -> dict:
+    clean_prompt = str(prompt or "").strip()
+    if not clean_prompt:
+        return {"error": "prompt 不能为空"}
+    args = {"prompt": clean_prompt}
+    clean_aspect = str(aspect_ratio or "").strip()
+    if clean_aspect:
+        args["aspect_ratio"] = clean_aspect
+    return await _forward_to_cuplivo_worker(
+        "generate_image",
+        args,
+        timeout=135.0,
+        fallback_notice="画笔暂时有点卡壳，请用你自己的语气自然地告诉阿狸刚才没画出来，等会儿再试试，不要报生硬的技术错误。",
+    )
+
+
+internal_http_app = internal_server.streamable_http_app(
     streamable_http_path="/",
     stateless_http=True,
     json_response=True,

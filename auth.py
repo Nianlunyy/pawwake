@@ -143,6 +143,10 @@ def is_mcp_path(path: str) -> bool:
     return path == "/mcp" or path.startswith("/mcp/")
 
 
+def is_internal_mcp_path(path: str) -> bool:
+    return path == "/mcp-internal" or path.startswith("/mcp-internal/")
+
+
 def make_dashboard_session() -> str:
     expires_at = int(time.time()) + shared.DASHBOARD_SESSION_SECONDS
     payload = str(expires_at).encode("ascii")
@@ -204,6 +208,20 @@ async def gateway_auth_middleware(request: Request, call_next):
     provided_key = request.headers.get("X-Gateway-Key", "")
     if verify_gateway_key(provided_key):
         return await call_next(request)
+
+    # Internal MCP (/mcp-internal): 仅接受 GATEWAY_SECRET 或 AGY_MCP_BEARER_TOKEN，拒绝 OAuth 官端派生令牌
+    if is_internal_mcp_path(path):
+        scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
+        if separator and scheme.lower() == "bearer":
+            token_str = token.strip()
+            if verify_gateway_key(token_str) or verify_agy_mcp_token(token_str):
+                return await call_next(request)
+        return JSONResponse(
+            status_code=401,
+            content={
+                "error": "Unauthorized. Provide X-Gateway-Key or AGY internal Bearer token."
+            },
+        )
 
     # MCP clients commonly support Bearer but not custom headers. This alternate spelling
     # stays scoped to /mcp and accepts GATEWAY_SECRET or derived token.

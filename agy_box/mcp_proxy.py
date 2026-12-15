@@ -38,7 +38,7 @@ class LocalMcpProxy:
         bearer_token: str,
         *,
         proxy_url: str = "",
-        timeout: float = 45.0,
+        timeout: float = 150.0,
     ) -> None:
         self.target_mcp_url = target_mcp_url.rstrip("/")
         parts = urlsplit(self.target_mcp_url)
