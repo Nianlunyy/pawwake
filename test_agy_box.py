@@ -315,6 +315,8 @@ class ChatRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured_models, ["google/gemini-4-neon"])
         data = json.loads(resp.body.decode("utf-8"))
         self.assertEqual(data["choices"][0]["message"]["content"], "在呢～")
+        self.assertEqual(data["fallback_info"]["to"], "google/gemini-4-neon")
+        self.assertEqual(data["fallback_info"]["reason"], "box_offline")
         snap_mock.assert_not_called()
 
     async def test_agy_stream_pre_byte_failure_falls_back_to_vertex_in_same_sse_stream(self):
@@ -368,6 +370,7 @@ class ChatRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         sse_text = "".join(chunks)
         self.assertEqual(resp.status_code, 200)
+        self.assertIn("fallback_info", sse_text)
         self.assertIn("吃热乎乎的小火锅～", sse_text)
         self.assertIn("data: [DONE]", sse_text)
         self.assertEqual(len(captured_vertex_bodies), 1)

@@ -1125,6 +1125,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             pass
 
     # ---------- AGY ACP 云端盒子通道（仅 model 以 agy/ 开头且非心跳/标题请求时介入） ----------
+    agy_fallback_info: dict | None = None
     if agy_bridge.is_agy_model(model) and not skip_conversation_log and not is_auto_wake:
         def _resolve_vertex_fallback() -> tuple[str, dict]:
             fb_model = (shared.DEFAULT_MODEL or "").strip()
@@ -1158,6 +1159,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                     content={"error": {"message": "AGY 盒子当前离线，且未配置 DEFAULT_MODEL 回退模型", "type": "agy_box_offline"}},
                 )
             print(f"🪂 {req_prefix}AGY 盒子离线，自动回退 Vertex 默认模型: {fb_model}", flush=True)
+            agy_fallback_info = {"from": model, "to": fb_model, "reason": "box_offline"}
             model = fb_model
             body["model"] = fb_model
         else:
@@ -1244,8 +1246,19 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                                 yield b"data: [DONE]\n\n"
                             else:
                                 fell_back = True
+                                fb_info = {"from": model, "to": fb_model, "reason": str(fb_exc)[:160]}
+                                fb_chunk = json.dumps(
+                                    {
+                                        "id": f"chatcmpl-{req_id}",
+                                        "object": "chat.completion.chunk",
+                                        "model": fb_model,
+                                        "choices": [{"index": 0, "delta": {"fallback_info": fb_info}}],
+                                    },
+                                    ensure_ascii=False,
+                                )
                                 fb_headers = shared.build_chat_completion_headers(shared.API_BASE_URL, shared.API_KEY)
                                 yield b": keep-alive\n\n"
+                                yield f"data: {fb_chunk}\n\n".encode("utf-8")
                                 async for chunk in _stream_and_capture_inner(
                                     fb_headers,
                                     fb_body,
@@ -1356,6 +1369,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                             content={"error": {"message": f"AGY 盒子异常且无回退模型: {fb_exc}", "type": "agy_box_error"}},
                         )
                     print(f"🪂 {req_prefix}非流式 AGY 异常 ({fb_exc})，无感回退 Vertex ({fb_model})", flush=True)
+                    agy_fallback_info = {"from": model, "to": fb_model, "reason": str(fb_exc)[:160]}
                     model = fb_model
                     body["model"] = fb_model
                 finally:
@@ -1520,6 +1534,25 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             req_id=req_id,
             busy_ref=busy_ref,
         )
+        if agy_fallback_info is not None:
+            _orig_stream = stream
+            _fb_meta = agy_fallback_info
+
+            async def _stream_with_fallback_meta():
+                fb_chunk = json.dumps(
+                    {
+                        "id": f"chatcmpl-{req_id}",
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"fallback_info": _fb_meta}}],
+                    },
+                    ensure_ascii=False,
+                )
+                yield f"data: {fb_chunk}\n\n".encode("utf-8")
+                async for part in _orig_stream:
+                    yield part
+
+            stream = _stream_with_fallback_meta()
         return _streaming_response(stream, pending_reminder_claims, busy_ref)
     else:
         # 非流式发送期间延长提醒处理时限；退出时标记送达或交回等待重试
@@ -1671,6 +1704,8 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                                                         assistant_usage=nonstream_usage)
                         )
 
+                    if agy_fallback_info is not None:
+                        resp_data["fallback_info"] = agy_fallback_info
                     return JSONResponse(status_code=200, content=resp_data)
                 else:
                     try:
