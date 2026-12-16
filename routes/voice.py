@@ -16,7 +16,7 @@ router = APIRouter()
 
 MAX_VOICE_AUDIO_BYTES = 2 * 1024 * 1024  # 2 MB 上限，保护 Render 512 MB 免费容器
 VOICE_TRANSCRIBE_TIMEOUT = 25.0
-DEFAULT_VOICE_STT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_VOICE_STT_MODEL = "gemini-3-flash-preview"
 
 VOICE_TRANSCRIBE_PROMPT = (
     "你是阿狸的语音转写助手。请仔细聆听这段来自阿狸的语音，完成两件事：\n"
@@ -59,7 +59,7 @@ def _parse_transcript_json(raw_text: str) -> tuple[str, str]:
 
 def _resolve_stt_model() -> str:
     """
-    优先级：VOICE_STT_MODEL > 默认 gemini-3.5-flash-lite（轻量独立分桶，快且不易触发 429）。
+    优先级：VOICE_STT_MODEL > 默认 gemini-3-flash-preview（与记忆/摘要的 3.5-flash-lite 拆开分桶，避免撞 429）。
     """
     configured = os.getenv("VOICE_STT_MODEL", "").strip()
     if configured:
