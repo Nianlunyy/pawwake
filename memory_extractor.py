@@ -262,6 +262,19 @@ def _is_image_block(item) -> bool:
     return False
 
 
+def _is_audio_block(item) -> bool:
+    if not isinstance(item, dict):
+        return False
+    btype = item.get("type")
+    if btype in {"input_audio", "audio"}:
+        return True
+    if isinstance(btype, str) and "audio" in btype:
+        return True
+    if "input_audio" in item:
+        return True
+    return False
+
+
 def _is_text_block(item) -> bool:
     if not isinstance(item, dict):
         return False
@@ -279,20 +292,33 @@ _GENERATED_MEDIA_MD_RE = re.compile(
 )
 
 
+_VOICE_PREFIX_DURATION_RE = re.compile(
+    r'\[语音\s+\d+"(?:\s*[｜|]\s*([^\]]+))?\]'
+)
+
+
 def _sanitize_generated_media_markdown(text: str) -> str:
-    """将正文中的站内生图/媒体链接清洗为自然语义占位，避免随机路径污染长期记忆。"""
-    if not text or "/api/media/" not in text:
+    """将正文中的站内生图/媒体链接与语音时长前缀清洗为自然语义，避免随机路径或秒数污染长期记忆。"""
+    if not text:
         return text
+    cleaned = text
+    if "/api/media/" in cleaned:
+        def _replace(match: re.Match) -> str:
+            alt = (match.group(1) or "").strip()
+            return f"[绘制的画面：{alt}]" if alt else "[绘制的画面]"
 
-    def _replace(match: re.Match) -> str:
-        alt = (match.group(1) or "").strip()
-        return f"[绘制的画面：{alt}]" if alt else "[绘制的画面]"
+        cleaned = _GENERATED_MEDIA_MD_RE.sub(_replace, cleaned)
+    if "[语音" in cleaned:
+        def _replace_voice(match: re.Match) -> str:
+            tone = (match.group(1) or "").strip()
+            return f"[阿狸语音｜{tone}]" if tone else "[阿狸语音]"
 
-    return _GENERATED_MEDIA_MD_RE.sub(_replace, text)
+        cleaned = _VOICE_PREFIX_DURATION_RE.sub(_replace_voice, cleaned)
+    return cleaned
 
 
 def _content_to_text(content) -> str:
-    """将消息 content 转换为纯文本，多模态数组中的图片块替换为 '[图片]'，站内生图链接归一化为语义描述。"""
+    """将消息 content 转换为纯文本，多模态数组中的图片/音频块替换为安全占位，站内媒体链接与语音时长归一化为自然语义。"""
     if isinstance(content, str):
         return _sanitize_generated_media_markdown(content)
     if isinstance(content, list):
@@ -305,6 +331,8 @@ def _content_to_text(content) -> str:
                         parts.append(_sanitize_generated_media_markdown(str(text)))
                 elif _is_image_block(item):
                     parts.append("[图片]")
+                elif _is_audio_block(item):
+                    parts.append("[阿狸语音]")
             elif isinstance(item, str):
                 parts.append(_sanitize_generated_media_markdown(item))
         return "\n".join(parts)

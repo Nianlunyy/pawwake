@@ -228,6 +228,7 @@ class AcpSession:
         self.proc: asyncio.subprocess.Process | None = None
         self.acp_session_id: str | None = None
         self.config_options: list[dict] = []
+        self.supports_audio: bool = False
         self.next_id = 0
         self.stderr_tail = ""
         self._stderr_task: asyncio.Task | None = None
@@ -268,6 +269,9 @@ class AcpSession:
         )
         if init.get("protocolVersion") != 1:
             raise RuntimeError(f"ACP 协议版本不兼容: {init.get('protocolVersion')}")
+        agent_caps = init.get("agentCapabilities") if isinstance(init.get("agentCapabilities"), dict) else {}
+        prompt_caps = agent_caps.get("promptCapabilities") if isinstance(agent_caps.get("promptCapabilities"), dict) else {}
+        self.supports_audio = bool(prompt_caps.get("audio"))
 
         sess = await self._request(
             "session/new",
@@ -383,6 +387,7 @@ class AcpSession:
         turn_id: str,
         prompt_text: str,
         images: list[dict[str, str]],
+        audios: list[dict[str, str]] | None = None,
         emit: Callable[[dict[str, Any]], Awaitable[None]],
         timeout: float = 300.0,
     ) -> None:
@@ -397,6 +402,15 @@ class AcpSession:
             data = str(img.get("data") or "")
             if data:
                 blocks.append({"type": "image", "mimeType": mime, "data": data})
+        if audios:
+            if self.supports_audio:
+                for aud in audios:
+                    mime = str(aud.get("mime_type") or "audio/wav")
+                    data = str(aud.get("data") or "")
+                    if data:
+                        blocks.append({"type": "audio", "mimeType": mime, "data": data})
+            else:
+                logger.info("当前 AGY CLI 未声明 promptCapabilities.audio，自动降级为纯文本提示")
         if not blocks:
             blocks.append({"type": "text", "text": "继续"})
 
@@ -620,12 +634,16 @@ class SingleProcessSessionManager:
                     self._active = sess
 
                 await sess.configure(model=model, thought_level=thought_level)
-                await sess.prompt(
-                    turn_id=turn_id,
-                    prompt_text=str(turn.get("prompt_text") or ""),
-                    images=list(turn.get("images") or []),
-                    emit=emit,
-                )
+                prompt_kwargs: dict[str, Any] = {
+                    "turn_id": turn_id,
+                    "prompt_text": str(turn.get("prompt_text") or ""),
+                    "images": list(turn.get("images") or []),
+                    "emit": emit,
+                }
+                audios = list(turn.get("audios") or [])
+                if audios:
+                    prompt_kwargs["audios"] = audios
+                await sess.prompt(**prompt_kwargs)
             except Exception as exc:
                 safe_msg = scrub_secrets(str(exc), *self._secrets_to_mask)[:400]
                 logger.warning("AGY 回合执行失败 (turn=%s): %s", turn_id, safe_msg)

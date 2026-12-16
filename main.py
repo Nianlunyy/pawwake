@@ -41,6 +41,7 @@ from routes.heartbeat import router as heartbeat_router
 from routes.secret_cards import router as secret_cards_router
 from routes.deliveries import router as deliveries_router
 from routes.agy_box import router as agy_box_router
+from routes.voice import router as voice_router
 from mcp_server import (
     http_app as mcp_http_app,
     internal_http_app as mcp_internal_http_app,
@@ -235,6 +236,7 @@ app.include_router(heartbeat_router, dependencies=database_dependencies)
 app.include_router(secret_cards_router, dependencies=database_dependencies)
 app.include_router(deliveries_router, dependencies=database_dependencies)
 app.include_router(agy_box_router)
+app.include_router(voice_router)
 app.include_router(settings_router)
 
 # ============================================================

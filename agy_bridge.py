@@ -111,14 +111,29 @@ def _extract_text_blocks(content: Any) -> str:
     return ""
 
 
-def _split_user_content_and_images(content: Any) -> tuple[str, list[dict[str, str]]]:
+_AUDIO_FORMAT_TO_MIME = {
+    "wav": "audio/wav",
+    "wave": "audio/wav",
+    "mp3": "audio/mpeg",
+    "mpeg": "audio/mpeg",
+    "ogg": "audio/ogg",
+    "webm": "audio/webm",
+    "m4a": "audio/mp4",
+    "mp4": "audio/mp4",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+}
+
+
+def _split_user_content_and_media(content: Any) -> tuple[str, list[dict[str, str]], list[dict[str, str]]]:
     if isinstance(content, str):
-        return content, []
+        return content, [], []
     if not isinstance(content, list):
-        return "", []
+        return "", [], []
 
     text_parts: list[str] = []
     images: list[dict[str, str]] = []
+    audios: list[dict[str, str]] = []
     for block in content:
         if not isinstance(block, dict):
             continue
@@ -138,7 +153,20 @@ def _split_user_content_and_images(content: Any) -> tuple[str, list[dict[str, st
                         "data": re.sub(r"\s+", "", match.group(2)),
                     }
                 )
-    return "\n\n".join(text_parts), images
+        elif btype == "input_audio":
+            audio_obj = block.get("input_audio")
+            if isinstance(audio_obj, dict):
+                raw_data = re.sub(r"\s+", "", str(audio_obj.get("data") or ""))
+                fmt = str(audio_obj.get("format") or "wav").strip().lower()
+                mime = _AUDIO_FORMAT_TO_MIME.get(fmt, f"audio/{fmt}" if fmt else "audio/wav")
+                if raw_data:
+                    audios.append({"mime_type": mime, "data": raw_data})
+    return "\n\n".join(text_parts), images, audios
+
+
+def _split_user_content_and_images(content: Any) -> tuple[str, list[dict[str, str]]]:
+    text, images, _audios = _split_user_content_and_media(content)
+    return text, images
 
 
 def build_agy_turn_payload(
@@ -195,9 +223,10 @@ def build_agy_turn_payload(
     # Current turn user message is the trailing user message
     prompt_text = ""
     images: list[dict[str, str]] = []
+    audios: list[dict[str, str]] = []
     if remaining and remaining[-1].get("role") == "user":
         current_user_msg = remaining.pop()
-        prompt_text, images = _split_user_content_and_images(
+        prompt_text, images, audios = _split_user_content_and_media(
             current_user_msg.get("content")
         )
 
@@ -232,6 +261,7 @@ def build_agy_turn_payload(
         "turn_hashes": turn_hashes,
         "prompt_text": prompt_text,
         "images": images,
+        "audios": audios,
     }
 
 
