@@ -591,19 +591,20 @@
                     <div>
                         <div class="settings-field">
                             <label>召回重排模型</label>
-                            <input type="text" id="set-RERANK_MODEL" class="input" placeholder="Qwen/Qwen3-Reranker-8B" autocomplete="off">
-                            <small class="form-hint">支持硅基流动等标准 /v1/rerank 模型（如 Qwen/Qwen3-Reranker-8B、BAAI/bge-reranker-v2-m3）。</small>
+                            <input type="text" id="set-RERANK_MODEL" class="input" placeholder="gemini-decision-2 或 Qwen/Qwen3-Reranker-8B" autocomplete="off">
+                            <small class="form-hint">支持 Gemini Decision 2（AI Studio 填 <code>gemini-decision-2</code>，OpenRouter 填 <code>google/gemini-decision-2</code>，Vertex AI 填 <code>gemini-decision-2</code>），也兼容硅基流动等标准 /v1/rerank 模型。</small>
                         </div>
                         <div class="settings-field">
                             <label>重排 API Base URL</label>
                             <input type="text" id="set-RERANK_BASE_URL" class="input" placeholder="留空时优先复用向量搜索的 API Base URL" autocomplete="off">
+                            <small class="form-hint">AI Studio 填 <code>https://generativelanguage.googleapis.com/v1beta/decisions</code>；OpenRouter 填 <code>https://openrouter.ai/api/v1/decisions</code>；Vertex AI 填含 <code>/projects/项目ID</code> 的 Vertex 地址即可。</small>
                         </div>
                         <div class="settings-field">
                             <label>重排 API Key</label>
-                            <input type="text" id="set-RERANK_API_KEY" class="input" placeholder="留空时优先复用向量搜索的 API Key" autocomplete="off">
+                            <input type="text" id="set-RERANK_API_KEY" class="input" placeholder="留空时优先复用向量搜索的 API Key（Vertex AI 可留空）" autocomplete="off">
                             <small class="form-hint" id="set-RERANK_API_KEY-hint"></small>
                         </div>
-                        <small class="form-hint">专用地址和钥匙须同时填写或同时留空；都留空时优先与向量搜索共用地址和 Key（其次使用基础连接）。失败时沿用原搜索。</small>
+                        <small class="form-hint">专用地址和钥匙须同时填写或同时留空（Vertex AI 地址走动态令牌，钥匙可留空）；都留空时优先与向量搜索共用地址和 Key（其次使用基础连接）。遇到 429 自动冷却并无缝回退原搜索。</small>
                     </div>
                 </div>
 

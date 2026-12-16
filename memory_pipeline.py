@@ -337,7 +337,8 @@ async def _search_memories_for_injection(
 
     model = shared.RERANK_MODEL
     if shared.MEMORY_RERANK_ENABLED and model:
-        candidates = await search(recall_rerank.POOL)
+        pool = recall_rerank.pool_size("memory")
+        candidates = await search(pool)
         if not candidates:
             return []
         if diag_out is not None:
@@ -347,6 +348,9 @@ async def _search_memories_for_injection(
         )
         if picked is not None:
             return picked[:min(recall_rerank.KEEP, limit)]
+        # 重排失败/限流冷却托底：直接复用已排好序的 RRF/混合候选，零额外数据库和向量调用
+        if limit <= pool:
+            return candidates[:limit]
     return await search(limit)
 
 
@@ -768,7 +772,8 @@ async def _search_conversations_for_injection(
     limit = shared.MAX_CONVERSATIONS_INJECT
     model = shared.RERANK_MODEL
     if shared.CONVERSATION_RERANK_ENABLED and model:
-        candidates = await search(recall_rerank.POOL)
+        pool = recall_rerank.pool_size("conversation")
+        candidates = await search(pool)
         if not candidates:
             return []
         picked = await recall_rerank.rerank(
@@ -776,6 +781,9 @@ async def _search_conversations_for_injection(
         )
         if picked is not None:
             return picked[:min(recall_rerank.KEEP, limit)]
+        # 重排失败/限流冷却托底：直接复用已排好序的候选片段，零额外数据库和向量调用
+        if limit <= pool:
+            return candidates[:limit]
     return await search(limit)
 
 

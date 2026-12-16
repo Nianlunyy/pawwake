@@ -301,10 +301,13 @@ async def save_settings(request: Request):
             if rerank_key_is_masked
             else rerank_api_key.strip()
         )
-        if bool(rerank_base_url) != bool(rerank_api_key):
-            return {"error": "重排专用地址和钥匙须同时填写或同时留空"}
+        import recall_rerank as _recall_rerank
+        rerank_is_vertex = bool(rerank_base_url) and _recall_rerank.is_vertex_rerank_url(rerank_base_url)
+        if not rerank_is_vertex and bool(rerank_base_url) != bool(rerank_api_key):
+            return {"error": "重排专用地址和钥匙须同时填写或同时留空（Vertex AI 地址可留空钥匙）"}
         if (
-            rerank_key_is_masked
+            not rerank_is_vertex
+            and rerank_key_is_masked
             and rerank_base_url != shared.RERANK_BASE_URL.strip()
         ):
             return {"error": "修改重排专用地址时须重新填写重排 API Key"}
