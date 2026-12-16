@@ -88,8 +88,11 @@ class TestDecision2Rerank(unittest.IsolatedAsyncioTestCase):
         state = json.loads(body["input"])
         self.assertIn("阿狸", state["scene"])
         self.assertIn("阿狸", state["note"])
+        self.assertEqual(state["relevance_criteria"], recall_rerank.CRITERIA)
         self.assertEqual(state["ali_message"], "今晚去上课膝盖还有点不舒服")
         self.assertIn("阿狸", body["questions"]["c1"]["instructions"])
+        self.assertIn("relevance_criteria", body["questions"]["c1"]["instructions"])
+        self.assertNotIn("criteria", body["questions"]["c1"])
         self.assertIn("阿狸", body["questions"]["gate"]["instructions"])
 
         # Decision 2 returns `probability`; low-score candidate (< 0.5) must be filtered out
