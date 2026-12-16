@@ -16,6 +16,7 @@ import asyncio
 import json
 import re
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -33,7 +34,7 @@ POOL = 20
 CONVERSATION_POOL = 12
 KEEP = 3
 GATE_LINE = 0.5
-TIMEOUTS = {"memory": 4.0, "conversation": 5.0}
+TIMEOUTS = {"memory": 8.0, "conversation": 10.0}
 CONVERSATION_TEXT_LIMIT = 700
 RATE_LIMIT_COOLDOWN_SECONDS = 60.0
 MIN_RETRY_AFTER_SECONDS = 10.0
@@ -73,6 +74,21 @@ QWEN_INSTRUCTIONS = {
 
 _VERTEX_PROJECT_RE = re.compile(r"/projects/([^/]+)", re.IGNORECASE)
 _cooldown_until: dict[str, float] = {}
+_loop_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Reuse a keep-alive AsyncClient per event loop to avoid per-request TLS handshakes."""
+    loop = asyncio.get_running_loop()
+    client = _loop_clients.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5)
+        )
+        _loop_clients[loop] = client
+    return client
 
 
 def pool_size(kind: str) -> int:
@@ -433,8 +449,8 @@ async def _post_decision_request(
     headers: dict,
     timeout: float,
 ) -> dict:
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(url, json=body, headers=headers)
+    client = _get_http_client()
+    response = await client.post(url, json=body, headers=headers, timeout=timeout)
     response.raise_for_status()
     return response.json()
 
@@ -479,7 +495,7 @@ async def rerank(model: str, query: str, candidates: list, kind: str):
             elif protocol == "vertex_ai":
                 url = build_vertex_decisions_url(base_url)
                 body = vertex_decisions_request_body(model, query, candidates, kind)
-                token = shared.get_vertex_access_token()
+                token = await asyncio.to_thread(shared.get_vertex_access_token)
                 headers = {
                     "Authorization": f"Bearer {token}",
                     "Content-Type": "application/json",
