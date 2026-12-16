@@ -62,8 +62,8 @@ class TestDecision2Rerank(unittest.IsolatedAsyncioTestCase):
             "gemini-decision-2",
         )
         self.assertEqual(
-            recall_rerank.normalize_decision_model("gemini-decision-2", "vertex_ai"),
-            "publishers/google/models/gemini-decision-2",
+            recall_rerank.normalize_decision_model("google/gemini-decision-2", "vertex_ai"),
+            "gemini-decision-2",
         )
         self.assertEqual(
             recall_rerank.normalize_decision_model("gemini-decision-2", "openrouter"),
@@ -89,11 +89,13 @@ class TestDecision2Rerank(unittest.IsolatedAsyncioTestCase):
         self.assertIn("阿狸", state["scene"])
         self.assertIn("阿狸", state["note"])
         self.assertEqual(state["relevance_criteria"], recall_rerank.CRITERIA)
+        self.assertEqual(state["gate_criteria"], recall_rerank.GATE_CRITERIA)
         self.assertEqual(state["ali_message"], "今晚去上课膝盖还有点不舒服")
         self.assertIn("阿狸", body["questions"]["c1"]["instructions"])
         self.assertIn("relevance_criteria", body["questions"]["c1"]["instructions"])
         self.assertNotIn("criteria", body["questions"]["c1"])
         self.assertIn("阿狸", body["questions"]["gate"]["instructions"])
+        self.assertNotIn("criteria", body["questions"]["gate"])
 
         # Decision 2 returns `probability`; low-score candidate (< 0.5) must be filtered out
         picked, gate = recall_rerank.pick(
@@ -181,7 +183,9 @@ class TestDecision2Rerank(unittest.IsolatedAsyncioTestCase):
             "https://aiplatform.googleapis.com/v1beta1/projects/pawwake-prod/locations/global/decisions",
         )
         self.assertEqual(mock_post.call_args.kwargs["headers"]["Authorization"], "Bearer ya29.fake-vertex-token")
-        self.assertEqual(mock_post.call_args.kwargs["json"]["model"], "publishers/google/models/gemini-decision-2")
+        self.assertEqual(mock_post.call_args.kwargs["json"]["model"], "gemini-decision-2")
+        self.assertIsInstance(mock_post.call_args.kwargs["json"]["input"], str)
+        self.assertNotIn("contents", mock_post.call_args.kwargs["json"])
 
     @patch("httpx.AsyncClient.post")
     async def test_openrouter_v1_decisions_flow(self, mock_post):

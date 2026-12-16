@@ -207,17 +207,12 @@ def build_vertex_decisions_url(base_url: str) -> str:
 
 def normalize_decision_model(model: str, protocol: str) -> str:
     raw = str(model or "").strip()
-    if protocol == "google_ai_studio":
+    if protocol in ("google_ai_studio", "vertex_ai"):
         if raw.startswith("publishers/google/models/"):
             return raw[len("publishers/google/models/"):]
         if raw.startswith("google/"):
             return raw[len("google/"):]
         return raw
-    if protocol == "vertex_ai":
-        if raw.startswith("publishers/"):
-            return raw
-        short = raw[len("google/"):] if raw.startswith("google/") else raw
-        return f"publishers/google/models/{short}"
     if protocol == "openrouter":
         if "/" not in raw and raw.lower().startswith("gemini-decision"):
             return f"google/{raw}"
@@ -318,6 +313,7 @@ def _build_companion_state_and_questions(
         "current_time_local": now_local.strftime("%Y-%m-%d %H:%M"),
         "cutoff_utc": now_utc.isoformat(),
         "relevance_criteria": CRITERIA,
+        "gate_criteria": GATE_CRITERIA,
         "ali_message": str(query or "")[:1000],
         "candidates": {
             str(index): _candidate_payload(candidate, kind)
@@ -345,10 +341,9 @@ def _build_companion_state_and_questions(
     questions["gate"] = {
         "type": "noul",
         "instructions": (
-            f"这 {len(candidates)} 条候选里，是否至少有一条能直接帮助回应阿狸当前的话？"
+            f"按 gate_criteria，这 {len(candidates)} 条候选里，是否至少有一条能直接帮助回应阿狸当前的话？"
             "注意人物、事件与当前时间；仅字面词相同不算对题。"
         ),
-        "criteria": GATE_CRITERIA,
     }
     return state, questions
 
@@ -389,16 +384,11 @@ def vertex_decisions_request_body(
     candidates: list,
     kind: str,
 ) -> dict:
-    """Build Vertex AI Decisions API request body."""
+    """Build Vertex AI Decisions API request body (`v1beta1/.../decisions`)."""
     state, questions = _build_companion_state_and_questions(query, candidates, kind)
     return {
         "model": normalize_decision_model(model, "vertex_ai"),
-        "contents": [
-            {
-                "role": "user",
-                "parts": [{"text": json.dumps(state, ensure_ascii=False)}],
-            }
-        ],
+        "input": json.dumps(state, ensure_ascii=False),
         "questions": questions,
     }
 
@@ -526,9 +516,14 @@ async def rerank(model: str, query: str, candidates: list, kind: str):
                     f"进入 {cd:.0f}s 冷却并回退原搜索"
                 )
             else:
+                detail = ""
+                if resp is not None:
+                    raw_text = str(getattr(resp, "text", "") or "").strip().replace("\n", " ")
+                    if raw_text:
+                        detail = f" detail={raw_text[:240]}"
                 print(
                     f"⚠️ {label}重排失败 {type(exc).__name__} {status} "
-                    f"{elapsed:.0f}ms，回退原搜索"
+                    f"{elapsed:.0f}ms{detail}，回退原搜索"
                 )
             return None
 
