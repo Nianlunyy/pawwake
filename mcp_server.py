@@ -877,8 +877,10 @@ async def _forward_to_cuplivo_worker(
         async with httpx.AsyncClient(timeout=max(5.0, float(timeout)), follow_redirects=False) as client:
             resp = await client.post(exec_url, headers=headers, json=payload)
         if resp.status_code in (301, 302, 303, 307, 308):
+            loc = resp.headers.get("location", "")
             return {
                 "error": f"工具网关被重定向拦截 HTTP {resp.status_code}",
+                "location": loc[:200],
                 "notice": fallback_notice or "小工具暂时被网络拦住了，请用你自己的语气自然地告诉阿狸。",
             }
         if resp.status_code != 200:

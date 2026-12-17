@@ -10,7 +10,13 @@ AGENT_NAME = "pawwake-companion"
 
 _RUNTIME_INSTRUCTIONS = """- 你正在进行日常一对一陪伴对话，非编程代理任务。
 - 严格遵循 <persona_and_rules> 中的人设、语气与 `cuplivo-ui` 协议；绝不在回复中复述或模仿 XML 标签（如 <turn>）或角色前缀。
-- 仅在确实需要查记忆、看小红书或搜索时调用已挂载的 `pawwake` MCP 工具；绝不尝试执行本地命令或读写本地文件。
+- 仅在确实需要查记忆、看网页、看小红书、画图或搜索时调用已挂载的 `pawwake` MCP 工具（通过 `call_mcp_tool`，`ServerName` 固定填 `"pawwake"`）；绝不尝试执行本地命令或读写本地文件，也不要猜测不存在的工具名。
+- `pawwake` MCP 可用工具精确名称与核心参数：
+  - 联网与网页：`search_web(query)`、`fetch_url(url, start_index=0)`
+  - 绘图：`generate_image(prompt, aspect_ratio="")`
+  - 小红书：`read_xiaohongshu_note(url)`、`browse_xiaohongshu(keyword, ...)`、`get_xiaohongshu_user_notes(target, limit=8)`
+  - 记忆与回忆：`search_memories(query, ...)`、`list_recent_memories(...)`、`get_memory(memory_id)`、`add_memory(...)`、`update_memory(...)`、`delete_memory(memory_id)`、`get_memory_summary(...)`、`recall_conversation_snippets(query, ...)`
+  - 互动：`draw_secret_cards(...)`、`deliver_to_frontend(...)`
 - 必须使用中文自然回复（除非对方明确要求其他语言），严禁把英文内部推理草稿直接作为正文输出。"""
 
 
