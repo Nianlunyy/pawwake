@@ -21,14 +21,14 @@ server = MCPServer(
     "Pawwake",
     title="Pawwake Memory",
     description="Search and manage Pawwake memories.",
-    version="4.3.0",
+    version="4.3.2",
 )
 
 internal_server = MCPServer(
     "PawwakeInternal",
     title="Pawwake Internal Tools",
     description="Internal Pawwake tools for Cuplivo & AGY bridge (excludes official-client-only handoff/summary tools).",
-    version="4.3.0",
+    version="4.3.2",
 )
 
 

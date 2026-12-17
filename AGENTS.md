@@ -36,3 +36,6 @@
 - **单进程内存红线**：小机仅 1GB RAM（+2GB Swap），保持全局最多 1 个活跃 `agy acp` 进程。
 - **路由与前缀约定**：前端 Google/Vertex 通道会自动给模型加 `google/` 前缀（如 `google/agy/gemini-4-carbon`），`agy_bridge.py` 需兼容可选 `<provider>/` 前缀；`skip_conversation_log=True`（标题生成）和 `is_auto_wake=True`（自动唤醒）请求固定走 `shared.DEFAULT_MODEL`（Vertex），不走 AGY。
 - **测试验证**：修改后端或 `agy_box` 后，使用本仓库虚拟环境 `./venv/bin/python -m unittest -v test_agy_box.py` 回归验证。
+- **架构与提示词偏好**：
+  - **保缓存、减少 429**：严禁在稳定前缀（system prompt / 分区缓存断点之前）中插入动态变化内容或破坏前缀一致性；上游限流时优先退避冷却/保守重试，避免连环补刀放大 429。
+  - **陪伴语境与称呼规范**：凡是发给模型的提示词（含重排、记忆提取、摘要、工具描述、系统提示等），**一律用「阿狸」指代用户**，避免使用生硬的「用户 / user」；同时保持自然、有温度的陪伴语境，**措辞不要过分冷硬、公文化或机械指令化**，以免破坏角色人设与聊天氛围。
