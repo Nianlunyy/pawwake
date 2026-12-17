@@ -60,6 +60,43 @@ def verify_cli_settings(settings_path: Path | str | None = None) -> dict:
     return data
 
 
+_MCP_DISPATCH_TOOLS = frozenset({"call_mcp_tool", "list_resources", "read_resource"})
+_SERVER_NAME_KEYS = ("ServerName", "serverName", "server_name", "server")
+
+
+def _extract_raw_input(params: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(params, dict):
+        return None
+    tool_call = params.get("toolCall")
+    if isinstance(tool_call, dict):
+        for key in ("rawInput", "input", "arguments"):
+            val = tool_call.get(key)
+            if isinstance(val, dict):
+                return val
+    for key in ("rawInput", "input", "arguments"):
+        val = params.get(key)
+        if isinstance(val, dict):
+            return val
+    return None
+
+
+def _extract_primary_tool_names(params: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    if not isinstance(params, dict):
+        return names
+    tool_call = params.get("toolCall")
+    if isinstance(tool_call, dict):
+        for key in ("toolName", "name"):
+            val = tool_call.get(key)
+            if isinstance(val, str) and val.strip():
+                names.append(val.strip())
+    for key in ("toolName", "name"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            names.append(val.strip())
+    return names
+
+
 def _extract_tool_names(params: dict[str, Any]) -> list[str]:
     candidates: list[str] = []
     if not isinstance(params, dict):
@@ -71,9 +108,9 @@ def _extract_tool_names(params: dict[str, Any]) -> list[str]:
             val = tool_call.get(key)
             if isinstance(val, str) and val.strip():
                 candidates.append(val.strip())
-        raw_input = tool_call.get("rawInput")
+        raw_input = _extract_raw_input(params)
         if isinstance(raw_input, dict):
-            for key in ("tool", "toolName", "name", "serverName", "server"):
+            for key in ("tool", "toolName", "ToolName", "name", "serverName", "ServerName", "server"):
                 val = raw_input.get(key)
                 if isinstance(val, str) and val.strip():
                     candidates.append(val.strip())
@@ -86,16 +123,69 @@ def _extract_tool_names(params: dict[str, Any]) -> list[str]:
     return candidates
 
 
+def _is_mcp_tool_name(name_lower: str, server_lower: str) -> bool:
+    if name_lower in _MCP_DISPATCH_TOOLS:
+        return True
+    if name_lower.startswith(f"mcp_{server_lower}_") or name_lower.startswith(f"mcp__{server_lower}__"):
+        return True
+    if name_lower.startswith(f"mcp({server_lower}/"):
+        return True
+    if name_lower.startswith(f"{server_lower}/") and "/" not in name_lower[len(server_lower) + 1 :]:
+        return True
+    return False
+
+
 def is_allowed_mcp_permission(params: dict[str, Any], server_name: str = "pawwake") -> bool:
-    """Return True ONLY when the requested permission belongs to `mcp_<server_name>_*`."""
-    prefix = f"mcp_{server_name}_".lower()
+    """Return True ONLY when the requested permission belongs to `server_name` MCP tools."""
+    sn = (server_name or "").strip().lower()
+    if not sn or not isinstance(params, dict):
+        return False
+
+    primary_names = [n.lower().strip("`'\" ") for n in _extract_primary_tool_names(params)]
+    # If an explicit primary tool name is present and it's NOT an MCP tool/dispatcher
+    # (e.g. read_file / write_file / run_command), never allow it even if title mentions pawwake.
+    if primary_names and not any(_is_mcp_tool_name(n, sn) for n in primary_names):
+        return False
+
+    raw_input = _extract_raw_input(params)
+    target_server = ""
+    if isinstance(raw_input, dict):
+        for key in _SERVER_NAME_KEYS:
+            val = raw_input.get(key)
+            if isinstance(val, str) and val.strip():
+                target_server = val.strip().lower()
+                break
+
+    # Lazy-loaded MCP tools via AGY's `call_mcp_tool` / `list_resources` / `read_resource`
+    if target_server:
+        if target_server != sn:
+            return False
+        if any(n in _MCP_DISPATCH_TOOLS for n in primary_names):
+            return True
+        if not primary_names:
+            tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+            kind = str(tool_call.get("kind") or "").strip().lower()
+            title = str(tool_call.get("title") or params.get("title") or "").strip().lower()
+            if kind == "mcp" or any(t in title for t in _MCP_DISPATCH_TOOLS) or f"mcp({sn}/" in title or f"{sn}/" in title:
+                return True
+
+    # If this is a generic MCP dispatcher without a matching target_server, deny
+    if primary_names and all(n in _MCP_DISPATCH_TOOLS for n in primary_names):
+        return False
+
+    prefixes = (f"mcp_{sn}_", f"mcp__{sn}__")
+    mcp_rule_prefix = f"mcp({sn}/"
     for candidate in _extract_tool_names(params):
         lower = candidate.lower().strip("`'\" ")
-        if lower.startswith(prefix):
+        if any(lower.startswith(p) for p in prefixes):
+            return True
+        if mcp_rule_prefix in lower:
+            return True
+        if lower.startswith(f"{sn}/") and len(lower) > len(sn) + 1 and "/" not in lower[len(sn) + 1 :]:
             return True
         # Handle titles like "Call mcp_pawwake_search_memories(...)"
         for token in lower.replace("(", " ").replace(")", " ").split():
-            if token.startswith(prefix):
+            if any(token.startswith(p) for p in prefixes):
                 return True
     return False
 

@@ -463,25 +463,97 @@ class AgyBoxLocalSafetyAndProcessTests(unittest.IsolatedAsyncioTestCase):
             parsed = permissions.verify_cli_settings(settings_path)
             self.assertEqual(parsed["toolPermission"], "request-review")
 
-        # Permission callback whitelist
-        mcp_req = {
-            "toolCall": {"toolName": "mcp_pawwake_search_memories"},
-            "options": [{"kind": "allow_once", "optionId": "opt_allow"}],
-        }
-        self.assertEqual(
-            permissions.build_permission_outcome(mcp_req),
-            {"outcome": {"outcome": "selected", "optionId": "opt_allow"}},
-        )
-
-        for bad_tool in ("read_file", "write_file", "run_command", "mcp_other_tool"):
-            bad_req = {
-                "toolCall": {"toolName": bad_tool},
+        # Permission callback whitelist (eager + lazy call_mcp_tool + mcp(pawwake/...))
+        allowed_reqs = [
+            {
+                "toolCall": {"toolName": "mcp_pawwake_search_memories"},
                 "options": [{"kind": "allow_once", "optionId": "opt_allow"}],
-            }
+            },
+            {
+                "toolCall": {
+                    "toolName": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "pawwake",
+                        "ToolName": "search_web",
+                        "Arguments": {"query": "hello"},
+                    },
+                },
+                "options": [{"kind": "allow_once", "optionId": "opt_allow"}],
+            },
+            {
+                "toolCall": {
+                    "title": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "pawwake",
+                        "ToolName": "fetch_url",
+                        "Arguments": {"url": "https://example.com"},
+                    },
+                },
+                "options": [{"kind": "allow_once", "optionId": "opt_allow"}],
+            },
+            {
+                "toolCall": {"title": "mcp(pawwake/fetch_url)"},
+                "options": [{"kind": "allow_once", "optionId": "opt_allow"}],
+            },
+        ]
+        for mcp_req in allowed_reqs:
+            self.assertEqual(
+                permissions.build_permission_outcome(mcp_req),
+                {"outcome": {"outcome": "selected", "optionId": "opt_allow"}},
+            )
+
+        denied_reqs = [
+            {"toolCall": {"toolName": "read_file"}},
+            {"toolCall": {"toolName": "write_file"}},
+            {"toolCall": {"toolName": "run_command"}},
+            {"toolCall": {"toolName": "mcp_other_tool"}},
+            {
+                "toolCall": {
+                    "toolName": "call_mcp_tool",
+                    "rawInput": {"ServerName": "other", "ToolName": "search_web"},
+                }
+            },
+            {"toolCall": {"toolName": "call_mcp_tool", "rawInput": {"ToolName": "search_web"}}},
+            {
+                "toolCall": {
+                    "toolName": "read_file",
+                    "title": "Read pawwake/secret.py",
+                    "rawInput": {"Path": "pawwake/secret.py", "ServerName": "pawwake"},
+                }
+            },
+            {
+                "toolCall": {
+                    "toolName": "run_command",
+                    "title": "Run mcp(pawwake/search_web)",
+                }
+            },
+        ]
+        for bad_req in denied_reqs:
+            bad_req["options"] = [{"kind": "allow_once", "optionId": "opt_allow"}]
             self.assertEqual(
                 permissions.build_permission_outcome(bad_req),
                 {"outcome": {"outcome": "cancelled"}},
             )
+
+        # Tool event normalization unwraps call_mcp_tool
+        ev = _normalize_acp_tool_event(
+            {
+                "toolCallId": "tc_1",
+                "toolName": "call_mcp_tool",
+                "status": "completed",
+                "rawInput": {
+                    "ServerName": "pawwake",
+                    "ToolName": "fetch_url",
+                    "Arguments": {"url": "https://example.com"},
+                },
+                "rawOutput": {"text": "ok"},
+            },
+            "turn_1",
+            1,
+        )
+        self.assertEqual(ev["name"], "fetch_url")
+        self.assertEqual(ev["arguments"], '{"url": "https://example.com"}')
+        self.assertEqual(ev["status"], "done")
 
     def test_agent_profile_writes_0600_and_preserves_inherit_mcp(self):
         with tempfile.TemporaryDirectory() as tmp:

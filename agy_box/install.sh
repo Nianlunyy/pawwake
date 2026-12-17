@@ -37,6 +37,9 @@ cat > "${CLI_DIR}/settings.json" <<'JSON'
 {
   "toolPermission": "request-review",
   "permissions": {
+    "allow": [
+      "mcp(pawwake/*)"
+    ],
     "deny": [
       "write_file(*)",
       "command(*)",
@@ -68,7 +71,7 @@ if [ ! -f "${ENV_FILE}" ]; then
   cat > "${ENV_FILE}" <<'ENV'
 # 填入你的 Render 网关地址与强随机密钥 (chmod 600)
 PAWWAKE_WS_URL=wss://<your-render-app>.onrender.com/ws/agy-box
-PAWWAKE_MCP_URL=https://<your-render-app>.onrender.com/mcp
+PAWWAKE_MCP_URL=https://<your-render-app>.onrender.com/mcp-internal
 AGY_BOX_TOKEN=<replace-with-strong-random-token>
 AGY_MCP_BEARER_TOKEN=<replace-with-strong-random-mcp-token>
 AGY_BIN=/home/pawwake-box/.local/bin/agy

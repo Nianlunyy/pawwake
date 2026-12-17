@@ -80,11 +80,29 @@ def _normalize_acp_tool_event(update: dict[str, Any], turn_id: str, fallback_seq
     """Normalize ACP `tool_call` / `tool_call_update` payload into a compact WS event."""
     call_id = str(update.get("toolCallId") or update.get("id") or f"agy_tc_{turn_id}_{fallback_seq}")
     raw_name = str(update.get("toolName") or update.get("name") or update.get("title") or "").strip()
+    raw_input = update.get("rawInput")
+    if raw_input is None:
+        raw_input = update.get("input")
+    if raw_input is None:
+        raw_input = update.get("arguments")
+
     clean_name = raw_name
-    for prefix in ("mcp_pawwake_", "mcp__pawwake__"):
+    for prefix in ("mcp_pawwake_", "mcp__pawwake__", "pawwake/"):
         if clean_name.lower().startswith(prefix):
             clean_name = clean_name[len(prefix):]
             break
+
+    display_input = raw_input
+    if clean_name.lower() == "call_mcp_tool" and isinstance(raw_input, dict):
+        inner_tool = str(
+            raw_input.get("ToolName") or raw_input.get("toolName") or raw_input.get("tool") or ""
+        ).strip()
+        if inner_tool:
+            clean_name = inner_tool
+        if "Arguments" in raw_input:
+            display_input = raw_input.get("Arguments")
+        elif "arguments" in raw_input:
+            display_input = raw_input.get("arguments")
 
     raw_status = str(update.get("status") or "").strip().lower()
     if raw_status in {"completed", "done", "succeeded", "success"}:
@@ -94,12 +112,7 @@ def _normalize_acp_tool_event(update: dict[str, Any], turn_id: str, fallback_seq
     else:
         status = "executing"
 
-    raw_input = update.get("rawInput")
-    if raw_input is None:
-        raw_input = update.get("input")
-    if raw_input is None:
-        raw_input = update.get("arguments")
-    args_str = _extract_acp_tool_text(raw_input, max_chars=2000)
+    args_str = _extract_acp_tool_text(display_input, max_chars=2000)
 
     raw_output = update.get("rawOutput")
     if raw_output is None:
@@ -354,7 +367,7 @@ class AcpSession:
             try:
                 msg = await self._read_message(timeout=rem)
             except asyncio.TimeoutError as exc:
-                raise TimeoutError(f"ACP {method} 超时 (>{timeout:.0f}s)") from exc
+                raise TimeoutError(f"ACP session/prompt 超时 (>{timeout:.0f}s)") from exc
             if msg.get("method") == "session/request_permission" and "id" in msg:
                 outcome = build_permission_outcome(msg.get("params") or {}, server_name="pawwake")
                 await self._send({"id": msg["id"], "result": outcome})
@@ -436,7 +449,7 @@ class AcpSession:
             try:
                 msg = await self._read_message(timeout=rem)
             except asyncio.TimeoutError as exc:
-                raise TimeoutError(f"ACP {method} 超时 (>{timeout:.0f}s)") from exc
+                raise TimeoutError(f"ACP session/prompt 超时 (>{timeout:.0f}s)") from exc
             method = msg.get("method")
 
             if method == "session/request_permission" and "id" in msg:
