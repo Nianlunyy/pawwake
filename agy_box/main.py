@@ -26,7 +26,7 @@ logging.basicConfig(
 logger = logging.getLogger("agy_box")
 
 DEFAULT_PING_INTERVAL = 25.0
-DEFAULT_PONG_TIMEOUT = 10.0
+DEFAULT_PONG_TIMEOUT = 35.0
 DEFAULT_IDLE_TTL = 1800.0
 
 
@@ -184,6 +184,12 @@ class AgyQuotaFetcher:
                 if force and age < self.min_force_interval:
                     return self._cached
 
+            def _lower_priority() -> None:
+                try:
+                    os.nice(10)
+                except Exception:
+                    pass
+
             proc = await asyncio.create_subprocess_exec(
                 self.agy_bin,
                 "--print",
@@ -194,6 +200,7 @@ class AgyQuotaFetcher:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                preexec_fn=_lower_priority if hasattr(os, "nice") else None,
             )
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
@@ -225,7 +232,7 @@ async def run_box_forever() -> None:
     proxy_url = os.environ.get("AGY_BOX_PROXY", "").strip()
     box_name = os.environ.get("AGY_BOX_NAME", socket.gethostname())
     ping_interval = float(os.environ.get("AGY_PING_INTERVAL", str(DEFAULT_PING_INTERVAL)))
-    pong_timeout = float(os.environ.get("AGY_PONG_TIMEOUT", str(DEFAULT_PONG_TIMEOUT)))
+    pong_timeout = max(30.0, float(os.environ.get("AGY_PONG_TIMEOUT", str(DEFAULT_PONG_TIMEOUT))))
     idle_ttl = float(os.environ.get("AGY_SESSION_IDLE_TTL", str(DEFAULT_IDLE_TTL)))
 
     # 启动前硬校验：settings.json 必须启用禁写/禁命令规则
@@ -253,6 +260,7 @@ async def run_box_forever() -> None:
             active_turn_task: asyncio.Task | None = None
             last_pong_mono = time.monotonic()
             waiting_pong_since: float | None = None
+            missed_pongs = 0
             send_lock = asyncio.Lock()
 
             async def _send_json(obj: dict) -> None:
@@ -292,14 +300,17 @@ async def run_box_forever() -> None:
                 logger.info("已连接 Pawwake 网关 (%s)，开启 %.0fs 心跳保活", box_name, ping_interval)
 
                 async def _ping_loop() -> None:
-                    nonlocal waiting_pong_since
+                    nonlocal waiting_pong_since, missed_pongs
                     while True:
                         await asyncio.sleep(ping_interval)
                         now = time.monotonic()
                         if waiting_pong_since is not None and (now - waiting_pong_since) > pong_timeout:
-                            logger.warning("WebSocket Pong 超时 (>%.0fs)，主动重连", pong_timeout)
-                            await ws.close()
-                            return
+                            missed_pongs += 1
+                            if missed_pongs >= 2:
+                                logger.warning("WebSocket Pong 连续超时 (%d 次, >%.0fs)，主动重连", missed_pongs, pong_timeout)
+                                await ws.close()
+                                return
+                            logger.warning("WebSocket Pong 延迟 (>%.0fs)，容忍本次抖动继续保活", pong_timeout)
                         waiting_pong_since = now
                         await _send_json({"type": "ping", "ts": time.time()})
 
@@ -317,6 +328,7 @@ async def run_box_forever() -> None:
                     if mtype == "pong":
                         last_pong_mono = time.monotonic()
                         waiting_pong_since = None
+                        missed_pongs = 0
                     elif mtype == "turn_cancel":
                         if active_turn_task and not active_turn_task.done():
                             active_turn_task.cancel()
