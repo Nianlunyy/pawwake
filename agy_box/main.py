@@ -74,18 +74,21 @@ async def _open_socks5_tunnel(proxy_url: str, target_host: str, target_port: int
 
 def _probe_agy_cli(agy_bin: str) -> tuple[str, list[str]]:
     ver_proc = subprocess.run(
-        [agy_bin, "--version"], capture_output=True, text=True, timeout=10, check=True
+        [agy_bin, "--version"], capture_output=True, text=True, timeout=20, check=True
     )
     version = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()[-1]
-    mod_proc = subprocess.run(
-        [agy_bin, "models"], capture_output=True, text=True, timeout=15, check=False
-    )
     models: list[str] = []
-    if mod_proc.returncode == 0:
-        for line in (mod_proc.stdout or "").splitlines():
-            token = line.strip().split(" ", 1)[0].strip()
-            if token and ("-" in token):
-                models.append(token)
+    try:
+        mod_proc = subprocess.run(
+            [agy_bin, "models"], capture_output=True, text=True, timeout=35, check=False
+        )
+        if mod_proc.returncode == 0:
+            for line in (mod_proc.stdout or "").splitlines():
+                token = line.strip().split(" ", 1)[0].strip()
+                if token and ("-" in token):
+                    models.append(token)
+    except subprocess.TimeoutExpired:
+        logger.warning("agy models 探测超时 (>35s)，跳过模型列表上报直接启动")
     return version, models
 
 

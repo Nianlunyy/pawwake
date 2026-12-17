@@ -237,7 +237,7 @@ class AcpSession:
     def is_alive(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
 
-    async def start(self, *, initialize_timeout: float = 30.0) -> None:
+    async def start(self, *, initialize_timeout: float = 75.0) -> None:
         cmd = [
             self.agy_bin,
             "acp",
@@ -258,41 +258,45 @@ class AcpSession:
         )
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
-        init = await self._request(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {"name": "pawwake-agy-box", "version": "1.0"},
-            },
-            timeout=initialize_timeout,
-        )
-        if init.get("protocolVersion") != 1:
-            raise RuntimeError(f"ACP 协议版本不兼容: {init.get('protocolVersion')}")
-        agent_caps = init.get("agentCapabilities") if isinstance(init.get("agentCapabilities"), dict) else {}
-        prompt_caps = agent_caps.get("promptCapabilities") if isinstance(agent_caps.get("promptCapabilities"), dict) else {}
-        self.supports_audio = bool(prompt_caps.get("audio"))
+        try:
+            init = await self._request(
+                "initialize",
+                {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {"name": "pawwake-agy-box", "version": "1.0"},
+                },
+                timeout=initialize_timeout,
+            )
+            if init.get("protocolVersion") != 1:
+                raise RuntimeError(f"ACP 协议版本不兼容: {init.get('protocolVersion')}")
+            agent_caps = init.get("agentCapabilities") if isinstance(init.get("agentCapabilities"), dict) else {}
+            prompt_caps = agent_caps.get("promptCapabilities") if isinstance(agent_caps.get("promptCapabilities"), dict) else {}
+            self.supports_audio = bool(prompt_caps.get("audio"))
 
-        sess = await self._request(
-            "session/new",
-            {
-                "cwd": str(self.work_dir),
-                "mcpServers": [
-                    {
-                        "name": "pawwake",
-                        "type": "http",
-                        "url": self.loopback_mcp_url,
-                        "headers": [],
-                    }
-                ],
-            },
-            timeout=initialize_timeout,
-        )
-        self.acp_session_id = str(sess.get("sessionId") or "")
-        if not self.acp_session_id:
-            raise RuntimeError("ACP session/new 未返回 sessionId")
-        self.config_options = list(sess.get("configOptions") or [])
-        self.last_used_mono = time.monotonic()
+            sess = await self._request(
+                "session/new",
+                {
+                    "cwd": str(self.work_dir),
+                    "mcpServers": [
+                        {
+                            "name": "pawwake",
+                            "type": "http",
+                            "url": self.loopback_mcp_url,
+                            "headers": [],
+                        }
+                    ],
+                },
+                timeout=initialize_timeout,
+            )
+            self.acp_session_id = str(sess.get("sessionId") or "")
+            if not self.acp_session_id:
+                raise RuntimeError("ACP session/new 未返回 sessionId")
+            self.config_options = list(sess.get("configOptions") or [])
+            self.last_used_mono = time.monotonic()
+        except BaseException:
+            await self.close()
+            raise
 
     async def _drain_stderr(self) -> None:
         if self.proc is None or self.proc.stderr is None:
@@ -347,7 +351,10 @@ class AcpSession:
         deadline = time.monotonic() + timeout
         while True:
             rem = max(0.5, deadline - time.monotonic())
-            msg = await self._read_message(timeout=rem)
+            try:
+                msg = await self._read_message(timeout=rem)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(f"ACP {method} 超时 (>{timeout:.0f}s)") from exc
             if msg.get("method") == "session/request_permission" and "id" in msg:
                 outcome = build_permission_outcome(msg.get("params") or {}, server_name="pawwake")
                 await self._send({"id": msg["id"], "result": outcome})
@@ -426,7 +433,10 @@ class AcpSession:
         tool_seq = 0
         while True:
             rem = max(0.5, deadline - time.monotonic())
-            msg = await self._read_message(timeout=rem)
+            try:
+                msg = await self._read_message(timeout=rem)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(f"ACP {method} 超时 (>{timeout:.0f}s)") from exc
             method = msg.get("method")
 
             if method == "session/request_permission" and "id" in msg:
@@ -645,7 +655,8 @@ class SingleProcessSessionManager:
                     prompt_kwargs["audios"] = audios
                 await sess.prompt(**prompt_kwargs)
             except Exception as exc:
-                safe_msg = scrub_secrets(str(exc), *self._secrets_to_mask)[:400]
+                raw_err = str(exc).strip() or type(exc).__name__
+                safe_msg = scrub_secrets(raw_err, *self._secrets_to_mask)[:400]
                 logger.warning("AGY 回合执行失败 (turn=%s): %s", turn_id, safe_msg)
                 await self.teardown_active("turn_error")
                 await emit({"type": "error", "turn_id": turn_id, "error": safe_msg})
