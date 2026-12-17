@@ -162,9 +162,9 @@ class AgyQuotaFetcher:
         self,
         agy_bin: str,
         *,
-        cache_ttl: float = 60.0,
+        cache_ttl: float = 180.0,
         min_force_interval: float = 10.0,
-        timeout: float = 20.0,
+        timeout: float = 45.0,
     ) -> None:
         self.agy_bin = agy_bin
         self.cache_ttl = cache_ttl
@@ -330,6 +330,7 @@ async def run_box_forever() -> None:
                                 await _send_json({"type": "quota_result", "request_id": rid, "quota": quota})
                             except Exception as q_exc:
                                 safe_qerr = scrub_secrets(str(q_exc), box_token, mcp_token)
+                                logger.warning("AGY 额度查询失败: %s", safe_qerr)
                                 await _send_json({"type": "quota_result", "request_id": rid, "error": safe_qerr})
 
                         asyncio.create_task(_handle_quota(req_id, force_flag))

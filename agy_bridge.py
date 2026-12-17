@@ -498,8 +498,8 @@ class AgyBoxHub:
         self,
         *,
         force: bool = False,
-        cache_ttl: float = 60.0,
-        timeout: float = 25.0,
+        cache_ttl: float = 180.0,
+        timeout: float = 50.0,
     ) -> dict[str, Any]:
         """Query Antigravity account quota from the attached `agy_box`."""
         now = time.monotonic()

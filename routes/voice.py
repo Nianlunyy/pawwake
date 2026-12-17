@@ -67,34 +67,14 @@ def _resolve_stt_model() -> str:
     return DEFAULT_VOICE_STT_MODEL
 
 
-@router.post("/api/voice/transcribe")
-async def transcribe_voice(request: Request):
-    """
-    轻量语音转写接口（供 Cuplivo Worker 在未单独配置 Vertex/Gemini Key 时回退调用）：
-    - 完全跳过记忆注入、对话落库与后台记忆提取，不污染长期记忆、不影响主对话缓存；
-    - 优先使用 Flash 轻量模型，与主对话模型分桶以减少 429。
-    """
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"success": False, "error": "请求 JSON 格式无效"}, status_code=400)
-
-    audio_b64 = str(body.get("audio_base64") or "").strip()
-    mime_type = str(body.get("mime_type") or "audio/wav").strip()
-    duration = int(body.get("duration") or 0)
-
-    if not audio_b64:
-        return JSONResponse({"success": False, "error": "缺少 audio_base64"}, status_code=400)
-
-    try:
-        raw_bytes = base64.b64decode(audio_b64, validate=False)
-    except Exception:
-        return JSONResponse({"success": False, "error": "audio_base64 解码失败"}, status_code=400)
-
-    if len(raw_bytes) == 0:
-        return JSONResponse({"success": False, "error": "音频内容为空"}, status_code=400)
-    if len(raw_bytes) > MAX_VOICE_AUDIO_BYTES:
-        return JSONResponse({"success": False, "error": "单条语音不能超过 2 MB"}, status_code=413)
+async def transcribe_audio_base64(
+    audio_b64: str,
+    mime_type: str = "audio/wav",
+) -> tuple[str, str, str]:
+    """Lightweight Flash STT helper. Returns `(transcript, tone, model)` or raises RuntimeError."""
+    clean_b64 = str(audio_b64 or "").strip()
+    if not clean_b64:
+        raise RuntimeError("缺少 audio_base64")
 
     audio_format = _mime_to_openai_audio_format(mime_type)
     model = _resolve_stt_model()
@@ -102,7 +82,7 @@ async def transcribe_voice(request: Request):
     api_url = (shared.API_BASE_URL or "").strip()
 
     if not api_url:
-        return JSONResponse({"success": False, "error": "网关未配置 API_BASE_URL"}, status_code=500)
+        raise RuntimeError("网关未配置 API_BASE_URL")
 
     payload = {
         "model": model,
@@ -115,7 +95,7 @@ async def transcribe_voice(request: Request):
                     {
                         "type": "input_audio",
                         "input_audio": {
-                            "data": audio_b64,
+                            "data": clean_b64,
                             "format": audio_format,
                         },
                     },
@@ -152,21 +132,60 @@ async def transcribe_voice(request: Request):
                         if isinstance(part, dict)
                     )
                 transcript, tone = _parse_transcript_json(str(raw_content))
-                return JSONResponse(
-                    {
-                        "success": True,
-                        "transcript": transcript,
-                        "tone": tone,
-                        "duration": max(0, duration),
-                        "model": model,
-                    }
-                )
+                return transcript, tone, model
             except Exception as exc:
                 last_error = str(exc)
                 if attempt == 0:
                     await asyncio.sleep(0.8)
 
-    return JSONResponse(
-        {"success": False, "error": last_error or "语音转写失败"},
-        status_code=502,
-    )
+    raise RuntimeError(last_error or "语音转写失败")
+
+
+@router.post("/api/voice/transcribe")
+async def transcribe_voice(request: Request):
+    """
+    轻量语音转写接口（供 Cuplivo Worker 在未单独配置 Vertex/Gemini Key 时回退调用）：
+    - 完全跳过记忆注入、对话落库与后台记忆提取，不污染长期记忆、不影响主对话缓存；
+    - 优先使用 Flash 轻量模型，与主对话模型分桶以减少 429。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"success": False, "error": "请求 JSON 格式无效"}, status_code=400)
+
+    audio_b64 = str(body.get("audio_base64") or "").strip()
+    mime_type = str(body.get("mime_type") or "audio/wav").strip()
+    duration = int(body.get("duration") or 0)
+
+    if not audio_b64:
+        return JSONResponse({"success": False, "error": "缺少 audio_base64"}, status_code=400)
+
+    try:
+        raw_bytes = base64.b64decode(audio_b64, validate=False)
+    except Exception:
+        return JSONResponse({"success": False, "error": "audio_base64 解码失败"}, status_code=400)
+
+    if len(raw_bytes) == 0:
+        return JSONResponse({"success": False, "error": "音频内容为空"}, status_code=400)
+    if len(raw_bytes) > MAX_VOICE_AUDIO_BYTES:
+        return JSONResponse({"success": False, "error": "单条语音不能超过 2 MB"}, status_code=413)
+
+    if not (shared.API_BASE_URL or "").strip():
+        return JSONResponse({"success": False, "error": "网关未配置 API_BASE_URL"}, status_code=500)
+
+    try:
+        transcript, tone, model = await transcribe_audio_base64(audio_b64, mime_type)
+        return JSONResponse(
+            {
+                "success": True,
+                "transcript": transcript,
+                "tone": tone,
+                "duration": max(0, duration),
+                "model": model,
+            }
+        )
+    except Exception as exc:
+        return JSONResponse(
+            {"success": False, "error": str(exc) or "语音转写失败"},
+            status_code=502,
+        )

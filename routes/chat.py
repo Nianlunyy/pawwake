@@ -1170,6 +1170,27 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                 thought_level=effective_effort,
                 turn_id=f"{req_id}_{uuid.uuid4().hex[:8]}",
             )
+            if agy_payload.get("audios"):
+                from routes import voice as voice_routes
+                transcript_lines: list[str] = []
+                for aud in agy_payload["audios"]:
+                    try:
+                        tr_text, tr_tone, _tr_model = await voice_routes.transcribe_audio_base64(
+                            aud.get("data", ""),
+                            aud.get("mime_type", "audio/wav"),
+                        )
+                        if tr_text:
+                            if tr_tone:
+                                transcript_lines.append(f"[阿狸发来的语音（语气：{tr_tone}）：{tr_text}]")
+                            else:
+                                transcript_lines.append(f"[阿狸发来的语音：{tr_text}]")
+                    except Exception as tr_exc:
+                        print(f"⚠️ {req_prefix}AGY 语音转写兜底失败: {tr_exc}", flush=True)
+                if transcript_lines:
+                    base_prompt = str(agy_payload.get("prompt_text") or "").strip()
+                    joined_tr = "\n".join(transcript_lines)
+                    agy_payload["prompt_text"] = f"{joined_tr}\n{base_prompt}" if base_prompt else joined_tr
+                    print(f"🎙️ {req_prefix}AGY 语音已转写注入 ({len(transcript_lines)} 段)", flush=True)
             if is_stream:
                 async def _agy_stream_with_fallback():
                     delivered_ok = False
