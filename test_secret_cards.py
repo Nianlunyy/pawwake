@@ -532,11 +532,12 @@ class SecretCardsTests(unittest.TestCase):
         self.assertEqual(len(captured_bodies), 5)
         draw_turn_body, human_body, cron_body, hdr_body, slid_body = captured_bodies
 
-        # 验证 1：抽牌当轮不重复拼接 <secret_wish_hint>
+        # 验证 1：抽牌当轮不重复拼接暗牌灵感旁白
         draw_turn_text = json.dumps(draw_turn_body["messages"], ensure_ascii=False)
+        self.assertNotIn("[心底藏着的暗牌灵感：", draw_turn_text)
         self.assertNotIn("<secret_wish_hint>", draw_turn_text)
 
-        # 验证 2：次轮静态 System Prompt 与前缀一字未改；<secret_wish_hint> 精准挂在锚定历史 user 消息末尾，最新 user 消息不含标签
+        # 验证 2：次轮静态 System Prompt 与前缀一字未改；暗牌灵感精准挂在锚定历史 user 消息末尾，最新 user 消息不含灵感旁白
         self.assertEqual(human_body["messages"][0]["role"], "system")
         self.assertEqual(human_body["messages"][0]["content"][0]["text"], "STATIC_SYS")
         human_anchor_msg = next(
@@ -544,18 +545,20 @@ class SecretCardsTests(unittest.TestCase):
             if m.get("role") == "user" and anchor_user_text in json.dumps(m, ensure_ascii=False)
         )
         human_anchor_text = json.dumps(human_anchor_msg, ensure_ascii=False)
-        self.assertIn("<secret_wish_hint>", human_anchor_text)
-        self.assertIn("失控沉沦为底色，与她双向投入而非单向炫技", human_anchor_text)
+        self.assertIn("[心底藏着的暗牌灵感：", human_anchor_text)
+        self.assertNotIn("<secret_wish_hint>", human_anchor_text)
+        self.assertIn("失控沉沦与阿狸双向投入，而非单向炫技", human_anchor_text)
         self.assertIn("轻描背脊", human_anchor_text)
         self.assertIn("温热香薰精油", human_anchor_text)
         human_latest_text = json.dumps(human_body["messages"][-1], ensure_ascii=False)
-        self.assertIn("<gateway_context>", human_latest_text)
-        self.assertNotIn("<secret_wish_hint>", human_latest_text)
+        self.assertIn("[此刻时间：", human_latest_text)
+        self.assertNotIn("<gateway_context>", human_latest_text)
+        self.assertNotIn("[心底藏着的暗牌灵感：", human_latest_text)
         self.assertEqual([t["function"]["name"] for t in human_body["tools"]], ["search_web", "draw_secret_cards"])
 
         # 验证 3：自动唤醒通道不注入暗牌手牌，且顶层 tools 与主聊天保持一致以对齐前缀缓存
         cron_full_text = json.dumps(cron_body["messages"], ensure_ascii=False)
-        self.assertNotIn("<secret_wish_hint>", cron_full_text)
+        self.assertNotIn("[心底藏着的暗牌灵感：", cron_full_text)
         cron_anchor_msg = next(
             m for m in cron_body["messages"]
             if m.get("role") == "user" and anchor_user_text in json.dumps(m, ensure_ascii=False)
@@ -569,11 +572,11 @@ class SecretCardsTests(unittest.TestCase):
             m for m in hdr_body["messages"]
             if m.get("role") == "user" and anchor_user_text in json.dumps(m, ensure_ascii=False)
         )
-        self.assertIn("<secret_wish_hint>", json.dumps(hdr_anchor_msg, ensure_ascii=False))
-        self.assertNotIn("<secret_wish_hint>", json.dumps(hdr_body["messages"][-1], ensure_ascii=False))
+        self.assertIn("[心底藏着的暗牌灵感：", json.dumps(hdr_anchor_msg, ensure_ascii=False))
+        self.assertNotIn("[心底藏着的暗牌灵感：", json.dumps(hdr_body["messages"][-1], ensure_ascii=False))
 
         # 验证 5：锚点消息滑出上下文窗口后，停止注入，绝不 fallback 到最新消息
-        self.assertNotIn("<secret_wish_hint>", json.dumps(slid_body["messages"], ensure_ascii=False))
+        self.assertNotIn("[心底藏着的暗牌灵感：", json.dumps(slid_body["messages"], ensure_ascii=False))
 
     def test_heartbeat_service_hides_and_blocks_draw_secret_cards(self):
         # 1) execute_background_tool_call 拦截 draw_secret_cards
@@ -763,18 +766,28 @@ class SecretCardsTests(unittest.TestCase):
         self.assertEqual(len(captured), 2)
         u11_body, u12_body = captured
 
-        # 第 11 轮：历史 U10 纹丝不动（0 缓存破坏），<secret_wish_hint> 挂在 U11 末尾
+        # 第 11 轮：历史 U10 纹丝不动（0 缓存破坏），暗牌灵感挂在 U11 末尾
         u10_in_r11 = next(m for m in u11_body["messages"] if "上一轮旧消息U10" in json.dumps(m, ensure_ascii=False))
-        self.assertNotIn("<secret_wish_hint>", json.dumps(u10_in_r11, ensure_ascii=False))
-        self.assertIn("<secret_wish_hint>", json.dumps(u11_body["messages"][-1], ensure_ascii=False))
+        self.assertNotIn("[心底藏着的暗牌灵感：", json.dumps(u10_in_r11, ensure_ascii=False))
+        self.assertIn("[心底藏着的暗牌灵感：", json.dumps(u11_body["messages"][-1], ensure_ascii=False))
 
-        # 第 12 轮：历史 U10 依然干净，历史 U11 末尾固化挂载 <secret_wish_hint>，最新 U12 保持干净，且 DB 已回填 anchor_message_id=12
+        # 第 12 轮：历史 U10 依然干净，历史 U11 末尾固化挂载暗牌灵感，最新 U12 保持干净，且 DB 已回填 anchor_message_id=12
         u10_in_r12 = next(m for m in u12_body["messages"] if "上一轮旧消息U10" in json.dumps(m, ensure_ascii=False))
         u11_in_r12 = next(m for m in u12_body["messages"] if "抽完啦，来吧U11" in json.dumps(m, ensure_ascii=False))
-        self.assertNotIn("<secret_wish_hint>", json.dumps(u10_in_r12, ensure_ascii=False))
-        self.assertIn("<secret_wish_hint>", json.dumps(u11_in_r12, ensure_ascii=False))
-        self.assertNotIn("<secret_wish_hint>", json.dumps(u12_body["messages"][-1], ensure_ascii=False))
+        self.assertNotIn("[心底藏着的暗牌灵感：", json.dumps(u10_in_r12, ensure_ascii=False))
+        self.assertIn("[心底藏着的暗牌灵感：", json.dumps(u11_in_r12, ensure_ascii=False))
+        self.assertNotIn("[心底藏着的暗牌灵感：", json.dumps(u12_body["messages"][-1], ensure_ascii=False))
         self.assertEqual(store.deck_state["active_hand"].get("anchor_message_id"), 12)
+
+    def test_extract_plain_user_text_strips_both_new_and_legacy_time_prefix(self):
+        self.assertEqual(
+            db_secret_cards.extract_plain_user_text("[此刻时间：2026年12月18日 23:34 星期五]\n\n[摸头] 抱抱我"),
+            "[摸头] 抱抱我",
+        )
+        self.assertEqual(
+            db_secret_cards.extract_plain_user_text("<gateway_context>当下时刻：2026年12月18日</gateway_context>\n\n抱抱我"),
+            "抱抱我",
+        )
 
 
 

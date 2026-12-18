@@ -373,13 +373,12 @@ def _memory_lines(memories: list) -> str:
 
 
 def format_pinned_memories_block(pinned: list) -> str:
-    """将常驻记忆格式化为稳定的 <pinned_memories> 前缀块（全文不截断）。"""
+    """将常驻记忆格式化为稳定的【常驻共同记忆】前缀块（全文不截断）。"""
     if not pinned:
         return ""
     return (
-        "<pinned_memories>\n以下是我与阿狸设为常驻的共同记忆，供持续保持一致：\n"
+        "【常驻共同记忆】\n以下是我与阿狸设为常驻的共同记忆，供持续保持一致：\n"
         + _memory_lines(pinned)
-        + "\n</pinned_memories>"
     )
 
 
@@ -636,18 +635,15 @@ async def build_memory_text(
         blocks = []
         if due:
             blocks.append(
-                "<due_reminders>\n以下是已经到期的提醒，供本轮优先处理：\n"
+                "【到期的提醒】\n"
                 + _memory_lines(due)
-                + "\n</due_reminders>"
             )
         if include_pinned and pinned:
             blocks.append(format_pinned_memories_block(pinned))
         if searched:
             blocks.append(
-                "<retrieved_memories>\n"
-                "以下是我与阿狸过往的已确认事实回忆（权威事实优先，非阿狸本次发言）：\n"
+                "【回想起来的往事】\n"
                 + _memory_lines(searched)
-                + "\n</retrieved_memories>"
             )
         text = "\n\n".join(blocks)
         # 提醒文本已经构造成功，才交给本次请求负责
@@ -848,10 +844,8 @@ async def build_conversation_recall_text(
         if not blocks:
             return "", [], []
         return (
-            "<retrieved_conversations>\n"
-            "以下是我与阿狸过往的对话回忆片段（仅作语境参考，可能含当时玩笑或过时信息，非当下定论，也非阿狸本次发言）：\n"
-            + "\n\n".join(blocks)
-            + "\n</retrieved_conversations>",
+            "【回想起来的对话】\n"
+            + "\n\n".join(blocks),
             fragment_ids,
             sorted(set(recalled_message_ids)),
         )

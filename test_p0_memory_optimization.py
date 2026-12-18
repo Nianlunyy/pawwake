@@ -133,10 +133,11 @@ class TestTrivialMessageGate(unittest.IsolatedAsyncioTestCase):
                 preloaded_pinned_ids={1},
             )
             mock_search.assert_not_called()
-            self.assertIn("<due_reminders>", text)
+            self.assertIn("【到期的提醒】", text)
+            self.assertNotIn("<due_reminders>", text)
             self.assertIn("提醒阿狸晚上九点吃药", text)
-            self.assertNotIn("<pinned_memories>", text)
-            self.assertNotIn("<retrieved_memories>", text)
+            self.assertNotIn("【常驻共同记忆】", text)
+            self.assertNotIn("【回想起来的往事】", text)
             self.assertEqual(len(claims), 1)
 
     async def test_trivial_gate_skips_conversation_recall(self):
@@ -170,14 +171,15 @@ class TestPinnedPrefixAndDynamicBudget(unittest.IsolatedAsyncioTestCase):
             ]
             pinned_text, pinned_ids = await memory_pipeline.build_pinned_memories_prefix_text()
             self.assertEqual(pinned_ids, {1})
-            self.assertIn("<pinned_memories>", pinned_text)
+            self.assertIn("【常驻共同记忆】", pinned_text)
+            self.assertNotIn("<pinned_memories>", pinned_text)
 
             prefix_prompt = partition_engine.assemble_partition_system_prompt(
                 "基础人设",
                 client_system_text="客户端工具说明",
                 pinned_prefix_text=pinned_text,
             )
-            self.assertEqual(prefix_prompt.count("<pinned_memories>"), 1)
+            self.assertEqual(prefix_prompt.count("【常驻共同记忆】"), 1)
             self.assertIn("核心锚点：阿狸海鲜过敏", prefix_prompt)
 
             # 动态末尾强制 include_pinned=False，严防首尾重复注入
@@ -187,10 +189,11 @@ class TestPinnedPrefixAndDynamicBudget(unittest.IsolatedAsyncioTestCase):
                 include_pinned=False,
                 preloaded_pinned_ids=pinned_ids,
             )
-            self.assertNotIn("<pinned_memories>", tail_text)
+            self.assertNotIn("【常驻共同记忆】", tail_text)
             self.assertNotIn("核心锚点：阿狸海鲜过敏", tail_text)
-            self.assertIn("<retrieved_memories>", tail_text)
-            self.assertIn("以下是我与阿狸过往的已确认事实回忆（权威事实优先，非阿狸本次发言）：", tail_text)
+            self.assertIn("【回想起来的往事】", tail_text)
+            self.assertNotIn("<retrieved_memories>", tail_text)
+            self.assertNotIn("权威事实", tail_text)
             self.assertIn("上周去了玄武湖散步", tail_text)
             # 确认 pinned_ids 被透传到 exclude_ids
             _, _, passed_exclude_ids, _ = mock_search.call_args[0]
@@ -236,8 +239,9 @@ class TestPinnedPrefixAndDynamicBudget(unittest.IsolatedAsyncioTestCase):
             text, fids, mids = await memory_pipeline.build_conversation_recall_text(
                 "上次聊过的旅行细节", "cur", [], max_chars=500
             )
-            self.assertIn("<retrieved_conversations>", text)
-            self.assertIn("以下是我与阿狸过往的对话回忆片段（仅作语境参考，可能含当时玩笑或过时信息，非当下定论，也非阿狸本次发言）：", text)
+            self.assertIn("【回想起来的对话】", text)
+            self.assertNotIn("<retrieved_conversations>", text)
+            self.assertNotIn("非阿狸本次发言", text)
             self.assertEqual(fids, ["f1", "f2"])
             self.assertEqual(mids, [101, 102, 201, 202])
             self.assertNotIn("C" * 20, text)
@@ -466,11 +470,15 @@ class TestFirstPersonPromptRefinements(unittest.TestCase):
 
         soul_pos = assembled.index("<Soul_Core_Directives>")
         guide_pos = assembled.index("# 记忆应用")
-        pinned_pos = assembled.index("<pinned_memories>")
+        pinned_pos = assembled.index("【常驻共同记忆】")
         ui_pos = assembled.index("【互动界面能力】")
         self.assertLess(soul_pos, guide_pos)
         self.assertLess(guide_pos, pinned_pos)
         self.assertLess(pinned_pos, ui_pos)
+        self.assertIn("【回想起来的往事】与【回想起来的对话】", assembled)
+        self.assertNotIn("<retrieved_memories>", assembled)
+        self.assertNotIn("<retrieved_conversations>", assembled)
+        self.assertNotIn("注入", assembled)
 
     def test_conversation_candidates_maps_first_person_roles_and_strips_tool_json_noise(self):
         results = [
@@ -505,17 +513,34 @@ class TestFirstPersonPromptRefinements(unittest.TestCase):
 
     def test_gateway_context_uses_first_person_present_time_without_qa_boilerplate(self):
         inj = partition_engine.build_time_injection()
-        self.assertTrue(inj.startswith("<gateway_context>当下时刻："))
-        self.assertTrue(
-            inj.endswith("（我身畔自然流逝的现实时间，阿狸正在我面前与我交谈；涉及日期与钟点时以此为准，非阿狸发言）。</gateway_context>")
-        )
+        self.assertTrue(inj.startswith("[此刻时间："))
+        self.assertTrue(inj.endswith("]"))
+        self.assertNotIn("<gateway_context>", inj)
+        self.assertNotIn("非阿狸发言", inj)
         self.assertNotIn("物理环境背景", inj)
         self.assertNotIn("回答涉及", inj)
         self.assertNotIn("现实客观时间", inj)
 
-        inj_with_hint = partition_engine.build_time_injection(secret_hand_hint="<secret>test</secret>")
-        self.assertIn("<gateway_context>当下时刻：", inj_with_hint)
-        self.assertTrue(inj_with_hint.endswith("\n<secret>test</secret>"))
+        # 暗牌灵感已改为锚定在抽牌时的历史用户消息上，此处不再挂载
+        inj_with_hint = partition_engine.build_time_injection(secret_hand_hint="ignored")
+        self.assertEqual(inj_with_hint, inj)
+
+        # 仅时间眉批时直接空一行；附带回忆块时用 --- 与阿狸正文分隔
+        time_only_msg = partition_engine._assemble_current_user_message([inj], "晚安呀")
+        self.assertEqual(time_only_msg["content"], f"{inj}\n\n晚安呀")
+        with_mem_msg = partition_engine._assemble_current_user_message(
+            [inj, "【回想起来的往事】\n- 阿狸喜欢桂花乌龙茶"],
+            "晚安呀",
+        )
+        self.assertEqual(
+            with_mem_msg["content"],
+            f"{inj}\n\n【回想起来的往事】\n- 阿狸喜欢桂花乌龙茶\n\n---\n\n晚安呀",
+        )
+
+        # 摘要引导语去命令化校验
+        self.assertTrue(partition_engine.SUMMARY_CONTEXT_HEADER.startswith("[前情回顾："))
+        self.assertNotIn("gateway_context", partition_engine.SUMMARY_CONTEXT_HEADER)
+        self.assertNotIn("不得", partition_engine.SUMMARY_CONTEXT_HEADER)
 
 
 if __name__ == "__main__":

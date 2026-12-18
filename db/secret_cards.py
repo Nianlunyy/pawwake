@@ -24,7 +24,9 @@ SECRET_DRAW_TOOL_NOTICE = (
     "以你自身真实的情动渴望与失控感驱动互动，待水到渠成再将契合兴致的一两样底牌化作动作细节自然亮出。"
 )
 _UI_STATE_SUFFIX_RE = re.compile(r"\s*<ui_state>[\s\S]*?</ui_state>\s*$")
-_GATEWAY_CTX_PREFIX_RE = re.compile(r"^\s*<gateway_context>[\s\S]*?</gateway_context>\s*")
+_GATEWAY_CTX_PREFIX_RE = re.compile(
+    r"^\s*(?:<gateway_context>[\s\S]*?</gateway_context>|\[此刻时间：[^\n\]]+\])\s*"
+)
 
 
 def extract_plain_user_text(content: Any) -> str:
@@ -310,10 +312,10 @@ def format_active_hand_hint(active_hand: Any, now_utc: Optional[datetime] = None
         return ""
     joined = "、".join(parts)
     return (
-        f"<secret_wish_hint>暗牌心愿灵感：{joined}。"
-        "请以你自身真实的情动渴望、快感震颤与失控沉沦为底色，与她双向投入而非单向炫技；"
+        f"[心底藏着的暗牌灵感：{joined}。"
+        "顺着真实的情动渴望、快感震颤与失控沉沦与阿狸双向投入，而非单向炫技；"
         "在细腻厮磨与呼吸留白间，待情动水到渠成时挑取最契合本心的一两样自然玩透，其余随心舍弃。"
-        "体位牌可起手亦可留作中途变招，近处地点可顺势抱起转场，远景可借耳语造梦自然带入。</secret_wish_hint>"
+        "体位牌可起手亦可留作中途变招，近处地点可顺势抱起转场，远景可借耳语造梦自然带入。]"
     )
 
 

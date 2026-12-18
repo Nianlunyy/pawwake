@@ -59,8 +59,10 @@ class TestMemoryPipelineQuota(unittest.IsolatedAsyncioTestCase):
                 args, _ = mock_search.call_args
                 self.assertEqual(args[0], "用户问句")
                 self.assertEqual(args[1], 2)
-                self.assertIn("<pinned_memories>", result)
-                self.assertIn("<retrieved_memories>", result)
+                self.assertIn("【常驻共同记忆】", result)
+                self.assertIn("【回想起来的往事】", result)
+                self.assertNotIn("<pinned_memories>", result)
+                self.assertNotIn("<retrieved_memories>", result)
                 self.assertIn("常驻1", result)
                 self.assertIn("动态记忆3", result)
 

@@ -49,7 +49,7 @@ def assemble_partition_system_prompt(
 ) -> str:
     """统一拼装分区缓存稳定前缀（主对话与心跳共用，保证字节一致以守住 BP1 前缀缓存）。
 
-    顺序：人设（含 <Soul_Core_Directives>）+（# 记忆应用）+ 常驻记忆（<pinned_memories>）+ 客户端静态 system（如【互动界面能力】）。
+    顺序：人设（含 <Soul_Core_Directives>）+（# 记忆应用）+ 常驻记忆（【常驻共同记忆】）+ 客户端静态 system（如【互动界面能力】）。
     将常驻记忆置于核心人设与长篇客户端规范之间，避免被长篇工具/界面说明稀释，仍完整落于 BP1 稳定缓存区内。
     """
     prompt = resolved_system_prompt or ""
@@ -297,9 +297,11 @@ def sanitize_messages_for_memory(messages: list) -> list:
 def _assemble_current_user_message(parts: list, raw_content) -> dict:
     """
     组装当前轮 user 消息：注入文本（时间/记忆，parts）+ 客户端原始 content。
+    当附带了提醒或回忆块（len(parts) > 1）且阿狸有文本发言时，用 `---` 分隔背景区与当下发言。
     content 为多模态数组时保留图片等非文本块，只把文本块并进注入文本，
     否则 image_url 块会在拼接时被丢弃，模型永远看不到图。
     """
+    has_context_blocks = len(parts) > 1
     if isinstance(raw_content, list):
         media_blocks = [
             b for b in raw_content
@@ -310,11 +312,22 @@ def _assemble_current_user_message(parts: list, raw_content) -> dict:
             if isinstance(b, dict) and b.get("type") == "text"
         )
         if media_blocks:
-            merged = "\n\n".join(parts + ([text_joined] if text_joined else []))
+            tail_parts = list(parts)
+            if text_joined:
+                if has_context_blocks:
+                    tail_parts.append("---")
+                tail_parts.append(text_joined)
+            merged = "\n\n".join(tail_parts)
             return {"role": "user", "content": media_blocks + [{"type": "text", "text": merged}]}
         raw_content = text_joined
-    parts.append(raw_content)
-    return {"role": "user", "content": "\n\n".join(parts)}
+    assembled = list(parts)
+    if raw_content:
+        if has_context_blocks:
+            assembled.append("---")
+        assembled.append(raw_content)
+    else:
+        assembled.append(raw_content)
+    return {"role": "user", "content": "\n\n".join(assembled)}
 
 
 def _message_text(message: dict) -> str:
@@ -385,13 +398,13 @@ def _is_title_generation_request(messages: list) -> bool:
 
 # 分区缓存模式下拼接到 system prompt 尾部的记忆使用说明。
 # 非缓存模式的对应说明在 build_system_prompt_with_memories 里（记忆和说明都在 system）；
-# 分区缓存模式记忆走 user 消息注入（<retrieved_memories> 块），这里只补静态说明，
+# 分区缓存模式记忆走 user 消息附带（【回想起来的往事】与【回想起来的对话】），这里只补静态说明，
 # 内容固定所以不破坏 system 缓存。
 MEMORY_USAGE_GUIDE = """
 
 # 记忆应用
-阿狸消息中的 <retrieved_memories> 块、<retrieved_conversations> 块，以及对话开头的摘要，都是过往记忆，使用时：
-- 当前对话内容的优先级始终高于注入的记忆；记忆只能用来佐证、呼应或提供背景，篇幅和分量都不能超过对当前对话的正面回应，不能让记忆内容反客为主，抢占本该回应当下的篇幅
+阿狸消息开头附带的【回想起来的往事】与【回想起来的对话】（如有，会以分隔线与阿狸当下说的话隔开），以及对话开头的前情回顾摘要，都是过往记忆，使用时：
+- 当前对话内容的优先级始终高于附带的记忆；记忆只能用来佐证、呼应或提供背景，篇幅和分量都不能超过对当前对话的正面回应，不能让记忆内容反客为主，抢占本该回应当下的篇幅
 - 自然运用，不刻意展示；仅在相关话题出现时引用，避免主动提及
 - 对重要信息（如健康、日期、约定）保持一致性
 - 新信息与记忆冲突时，以新信息为准
@@ -402,9 +415,9 @@ MEMORY_USAGE_GUIDE = """
 """
 
 SUMMARY_CONTEXT_HEADER = (
-    "[以下是之前对话的摘要，帮助你回忆上下文。"
-    "摘要记录的是历史语境，不得把其中的相对时间按当前日期重新解释；"
-    "当前时间只以 gateway_context 为准]"
+    "[前情回顾：以下是之前相处的记忆摘要，"
+    "其中的相对时间对应当时的历史语境，"
+    "当下现实钟点请看最新消息开头的时间记录]"
 )
 
 SUMMARY_RANGE_RE = re.compile(
@@ -453,16 +466,13 @@ def _combined_summary_range(parts: list) -> str:
 
 
 def build_time_injection(secret_hand_hint: str = "") -> str:
-    """构建时间注入文本（东八区）；暗牌灵感已改为锚定在抽牌时的历史用户消息上，此处不再挂载。"""
+    """构建时间眉批（东八区）；暗牌灵感已改为锚定在抽牌时的历史用户消息上，此处不再挂载。"""
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc + timedelta(hours=shared.TIMEZONE_HOURS)
     weekday_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
     weekday = weekday_names[now_local.weekday()]
     time_str = now_local.strftime("%Y年%m月%d日 %H:%M")
-    return (
-        f"<gateway_context>当下时刻：{time_str} {weekday}"
-        f"（我身畔自然流逝的现实时间，阿狸正在我面前与我交谈；涉及日期与钟点时以此为准，非阿狸发言）。</gateway_context>"
-    )
+    return f"[此刻时间：{time_str} {weekday}]"
 
 
 def _append_hint_to_user_content(content, hint: str):

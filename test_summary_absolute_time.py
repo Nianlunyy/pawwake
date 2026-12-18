@@ -294,8 +294,8 @@ def test_prefix_cache_stability():
         assert old == updated
 
     time_inj = partition_engine.build_time_injection()
-    assert "<gateway_context>" in time_inj
-    return "前缀缓存稳定，时间注入标签完整"
+    assert time_inj.startswith("[此刻时间：") and time_inj.endswith("]")
+    return "前缀缓存稳定，时间眉批格式完整"
 
 
 if __name__ == "__main__":
