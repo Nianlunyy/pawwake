@@ -793,6 +793,49 @@ class AgyBoxLocalSafetyAndProcessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res3["stale"])
         self.assertEqual(res3["quota"]["groups"][0]["name"], "Gemini Models")
 
+    def test_heartbeat_stale_detection_does_not_reset_on_ping(self):
+        from agy_box.main import is_heartbeat_stale
+
+        last_pong = 100.0
+        # 25s and 50s without pong: still tolerated (swap stall), not stale yet
+        stale_25, silent_25, threshold = is_heartbeat_stale(125.0, last_pong, ping_interval=25.0, pong_timeout=35.0)
+        self.assertFalse(stale_25)
+        self.assertEqual(silent_25, 25.0)
+        self.assertEqual(threshold, 65.0)
+
+        stale_50, silent_50, _ = is_heartbeat_stale(150.0, last_pong, ping_interval=25.0, pong_timeout=35.0)
+        self.assertFalse(stale_50)
+        self.assertEqual(silent_50, 50.0)
+
+        # At 65s / 75s without pong: must detect stale connection and trigger reconnect
+        stale_65, silent_65, _ = is_heartbeat_stale(165.0, last_pong, ping_interval=25.0, pong_timeout=35.0)
+        self.assertTrue(stale_65)
+        self.assertEqual(silent_65, 65.0)
+
+    async def test_socks5_tunnel_times_out_when_proxy_stalls(self):
+        from agy_box.main import _open_socks5_tunnel
+
+        async def _silent_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                await reader.read(16)
+                await asyncio.sleep(5.0)
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(_silent_proxy, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            with self.assertRaises(TimeoutError):
+                await _open_socks5_tunnel(
+                    f"socks5h://127.0.0.1:{port}",
+                    "example.com",
+                    443,
+                    timeout=0.15,
+                )
+        finally:
+            server.close()
+            await server.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()

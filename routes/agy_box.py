@@ -1,11 +1,17 @@
 """WebSocket and status routes for the remote `agy_box` daemon."""
 
+import asyncio
+import logging
+
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 import agy_bridge
 import auth
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+WS_RECEIVE_TIMEOUT_SECONDS = agy_bridge.BOX_STALE_SECONDS + 20.0
 
 
 @router.websocket("/ws/agy-box")
@@ -20,14 +26,27 @@ async def agy_box_websocket(websocket: WebSocket):
 
     await websocket.accept()
     await agy_bridge.hub.register(websocket)
+    logger.info("AGY 盒子 WebSocket 已建立连接")
     try:
         while True:
-            data = await websocket.receive_json()
+            data = await asyncio.wait_for(
+                websocket.receive_json(),
+                timeout=WS_RECEIVE_TIMEOUT_SECONDS,
+            )
             await agy_bridge.hub.handle_message(websocket, data)
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
+    except asyncio.TimeoutError:
+        logger.warning(
+            "AGY 盒子 WebSocket 超过 %.0fs 未收到任何心跳或消息，主动关闭僵尸连接",
+            WS_RECEIVE_TIMEOUT_SECONDS,
+        )
+        try:
+            await websocket.close(code=4002, reason="Heartbeat timeout")
+        except Exception:
+            pass
+    except WebSocketDisconnect as exc:
+        logger.info("AGY 盒子 WebSocket 断开: code=%s reason=%s", exc.code, exc.reason or "")
+    except Exception as exc:
+        logger.warning("AGY 盒子 WebSocket 异常断开: %s: %s", type(exc).__name__, exc)
     finally:
         await agy_bridge.hub.unregister(websocket)
 

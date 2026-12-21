@@ -28,9 +28,50 @@ logger = logging.getLogger("agy_box")
 DEFAULT_PING_INTERVAL = 25.0
 DEFAULT_PONG_TIMEOUT = 35.0
 DEFAULT_IDLE_TTL = 1800.0
+DEFAULT_SOCKS5_TIMEOUT = 15.0
+DEFAULT_SEND_TIMEOUT = 10.0
 
 
-async def _open_socks5_tunnel(proxy_url: str, target_host: str, target_port: int) -> socket.socket:
+def _enable_tcp_keepalive(sock: socket.socket) -> None:
+    """Enable TCP keepalive and TCP_NODELAY so half-open tunnels surface quickly."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    for opt_name, val in (
+        ("TCP_KEEPIDLE", 30),
+        ("TCP_KEEPINTVL", 10),
+        ("TCP_KEEPCNT", 3),
+    ):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+            except OSError:
+                pass
+
+
+async def _recv_exact(loop: asyncio.AbstractEventLoop, sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = await loop.sock_recv(sock, n - len(buf))
+        if not chunk:
+            raise RuntimeError("SOCKS5 代理提前关闭连接")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+async def _open_socks5_tunnel(
+    proxy_url: str,
+    target_host: str,
+    target_port: int,
+    *,
+    timeout: float = DEFAULT_SOCKS5_TIMEOUT,
+) -> socket.socket:
     """Open a TCP socket to target_host:target_port through a SOCKS5/SOCKS5h proxy."""
     p = urlsplit(proxy_url)
     proxy_host = p.hostname or "127.0.0.1"
@@ -39,12 +80,14 @@ async def _open_socks5_tunnel(proxy_url: str, target_host: str, target_port: int
     loop = asyncio.get_running_loop()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setblocking(False)
-    try:
+    _enable_tcp_keepalive(sock)
+
+    async def _handshake() -> None:
         await loop.sock_connect(sock, (proxy_host, proxy_port))
         # SOCKS5 greeting: version=5, nmethods=1, method=0 (no auth)
         await loop.sock_sendall(sock, b"\x05\x01\x00")
-        resp = await loop.sock_recv(sock, 2)
-        if len(resp) < 2 or resp[0] != 5 or resp[1] != 0:
+        resp = await _recv_exact(loop, sock, 2)
+        if resp[0] != 5 or resp[1] != 0:
             raise RuntimeError(f"SOCKS5 握手失败: {resp!r}")
 
         host_bytes = target_host.encode("idna")
@@ -55,21 +98,40 @@ async def _open_socks5_tunnel(proxy_url: str, target_host: str, target_port: int
             + struct.pack("!H", target_port)
         )
         await loop.sock_sendall(sock, req)
-        hdr = await loop.sock_recv(sock, 4)
-        if len(hdr) < 4 or hdr[1] != 0:
+        hdr = await _recv_exact(loop, sock, 4)
+        if hdr[1] != 0:
             raise RuntimeError(f"SOCKS5 CONNECT 失败: {hdr!r}")
         atyp = hdr[3]
         if atyp == 1:
-            await loop.sock_recv(sock, 6)
+            await _recv_exact(loop, sock, 6)
         elif atyp == 3:
-            alen = (await loop.sock_recv(sock, 1))[0]
-            await loop.sock_recv(sock, alen + 2)
+            alen = (await _recv_exact(loop, sock, 1))[0]
+            await _recv_exact(loop, sock, alen + 2)
         elif atyp == 4:
-            await loop.sock_recv(sock, 18)
+            await _recv_exact(loop, sock, 18)
+
+    try:
+        await asyncio.wait_for(_handshake(), timeout=timeout)
         return sock
-    except Exception:
+    except asyncio.TimeoutError as exc:
+        sock.close()
+        raise TimeoutError(f"SOCKS5 隧道握手超时 (>{timeout:.0f}s)") from exc
+    except BaseException:
         sock.close()
         raise
+
+
+def is_heartbeat_stale(
+    now: float,
+    last_pong_mono: float,
+    *,
+    ping_interval: float = DEFAULT_PING_INTERVAL,
+    pong_timeout: float = DEFAULT_PONG_TIMEOUT,
+) -> tuple[bool, float, float]:
+    """Return `(is_stale, silent_seconds, threshold)` without resetting on each ping."""
+    threshold = max(pong_timeout + ping_interval, ping_interval * 2 + 15.0)
+    silent = max(0.0, now - last_pong_mono)
+    return silent >= threshold, silent, threshold
 
 
 def _probe_agy_cli(agy_bin: str) -> tuple[str, list[str]]:
@@ -255,18 +317,21 @@ async def run_box_forever() -> None:
     try:
         while True:
             ws = None
+            tun_sock = None
             idle_task = None
             ping_task = None
             active_turn_task: asyncio.Task | None = None
-            last_pong_mono = time.monotonic()
-            waiting_pong_since: float | None = None
-            missed_pongs = 0
+            last_server_mono = time.monotonic()
+            warned_silent = False
             send_lock = asyncio.Lock()
 
             async def _send_json(obj: dict) -> None:
                 async with send_lock:
                     if ws is not None:
-                        await ws.send(json.dumps(obj, ensure_ascii=False))
+                        await asyncio.wait_for(
+                            ws.send(json.dumps(obj, ensure_ascii=False)),
+                            timeout=DEFAULT_SEND_TIMEOUT,
+                        )
 
             try:
                 parsed = urlsplit(ws_url)
@@ -279,15 +344,16 @@ async def run_box_forever() -> None:
                     "ping_interval": None,  # Use explicit 25s JSON ping/pong below
                     "max_size": 16 * 1024 * 1024,
                 }
-                tun_sock = None
+                logger.info("正在连接 Pawwake 网关: %s", ws_url)
                 if proxy_url:
                     tun_sock = await _open_socks5_tunnel(proxy_url, target_host, target_port)
                     connect_kwargs["sock"] = tun_sock
                     connect_kwargs["server_hostname"] = target_host if parsed.scheme == "wss" else None
 
-                logger.info("正在连接 Pawwake 网关: %s", ws_url)
                 ws = await websockets.connect(ws_url, **connect_kwargs)
+                tun_sock = None  # Ownership transferred to ws
                 backoff = 2.0
+                last_server_mono = time.monotonic()
                 await _send_json(
                     {
                         "type": "hello",
@@ -300,19 +366,47 @@ async def run_box_forever() -> None:
                 logger.info("已连接 Pawwake 网关 (%s)，开启 %.0fs 心跳保活", box_name, ping_interval)
 
                 async def _ping_loop() -> None:
-                    nonlocal waiting_pong_since, missed_pongs
-                    while True:
-                        await asyncio.sleep(ping_interval)
-                        now = time.monotonic()
-                        if waiting_pong_since is not None and (now - waiting_pong_since) > pong_timeout:
-                            missed_pongs += 1
-                            if missed_pongs >= 2:
-                                logger.warning("WebSocket Pong 连续超时 (%d 次, >%.0fs)，主动重连", missed_pongs, pong_timeout)
+                    nonlocal warned_silent
+                    try:
+                        while True:
+                            await asyncio.sleep(ping_interval)
+                            now = time.monotonic()
+                            stale, silent, threshold = is_heartbeat_stale(
+                                now,
+                                last_server_mono,
+                                ping_interval=ping_interval,
+                                pong_timeout=pong_timeout,
+                            )
+                            if stale:
+                                logger.warning(
+                                    "WebSocket 心跳静默超时 (已 %.0fs 未收到服务端回包, 阈值 %.0fs)，主动重连",
+                                    silent,
+                                    threshold,
+                                )
                                 await ws.close()
                                 return
-                            logger.warning("WebSocket Pong 延迟 (>%.0fs)，容忍本次抖动继续保活", pong_timeout)
-                        waiting_pong_since = now
-                        await _send_json({"type": "ping", "ts": time.time()})
+                            if silent > pong_timeout and not warned_silent:
+                                warned_silent = True
+                                logger.warning(
+                                    "WebSocket Pong 延迟 (已 %.0fs 未收到回包)，容忍本次抖动继续保活",
+                                    silent,
+                                )
+                            await _send_json({"type": "ping", "ts": time.time()})
+                    except asyncio.CancelledError:
+                        raise
+                    except websockets.exceptions.ConnectionClosed:
+                        return
+                    except Exception as ping_exc:
+                        safe_perr = scrub_secrets(str(ping_exc), box_token, mcp_token)
+                        logger.warning(
+                            "WebSocket 心跳发送异常 (%s%s)，主动断开重连",
+                            type(ping_exc).__name__,
+                            f": {safe_perr}" if safe_perr else "",
+                        )
+                        try:
+                            await asyncio.wait_for(ws.close(), timeout=5.0)
+                        except Exception:
+                            pass
 
                 async def _idle_loop() -> None:
                     while True:
@@ -323,12 +417,12 @@ async def run_box_forever() -> None:
                 idle_task = asyncio.create_task(_idle_loop())
 
                 async for raw in ws:
+                    last_server_mono = time.monotonic()
+                    warned_silent = False
                     data = json.loads(raw)
                     mtype = data.get("type")
                     if mtype == "pong":
-                        last_pong_mono = time.monotonic()
-                        waiting_pong_since = None
-                        missed_pongs = 0
+                        continue
                     elif mtype == "turn_cancel":
                         if active_turn_task and not active_turn_task.done():
                             active_turn_task.cancel()
@@ -361,27 +455,33 @@ async def run_box_forever() -> None:
                 raise
             except Exception as exc:
                 safe_err = scrub_secrets(str(exc), box_token, mcp_token)
-                logger.warning("网关连接中断 (%s)，%.1fs 后重连", safe_err, backoff)
+                err_desc = f"{type(exc).__name__}: {safe_err}" if safe_err else type(exc).__name__
+                logger.warning("网关连接中断 (%s)，%.1fs 后重连", err_desc, backoff)
             finally:
-                for t in (ping_task, idle_task):
-                    if t is not None and not t.done():
+                for t in (ping_task, idle_task, active_turn_task):
+                    if t is None:
+                        continue
+                    if not t.done():
                         t.cancel()
                         try:
-                            await t
-                        except (asyncio.CancelledError, Exception):
+                            await asyncio.wait_for(t, timeout=5.0)
+                        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                             pass
-                if active_turn_task is not None and not active_turn_task.done():
-                    active_turn_task.cancel()
-                    try:
-                        await active_turn_task
-                    except (asyncio.CancelledError, Exception):
-                        pass
+                    elif not t.cancelled():
+                        try:
+                            _ = t.exception()
+                        except Exception:
+                            pass
                 if ws is not None:
                     try:
-                        await ws.close()
+                        await asyncio.wait_for(ws.close(), timeout=5.0)
                     except Exception:
                         pass
-                _ = last_pong_mono
+                if tun_sock is not None:
+                    try:
+                        tun_sock.close()
+                    except Exception:
+                        pass
 
             await asyncio.sleep(backoff)
             backoff = min(30.0, backoff * 2)
