@@ -1052,6 +1052,207 @@ def _is_safe_public_url(raw_url: str) -> str:
     return parsed.geturl()
 
 
+_X_STATUS_HOSTS = frozenset({
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+    "fxtwitter.com",
+    "www.fxtwitter.com",
+    "vxtwitter.com",
+    "www.vxtwitter.com",
+    "fixupx.com",
+    "www.fixupx.com",
+    "fixvx.com",
+    "www.fixvx.com",
+})
+
+
+def _parse_x_status_url(raw_url: str) -> dict | None:
+    try:
+        parsed = urlsplit(str(raw_url or "").strip())
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _X_STATUS_HOSTS:
+        return None
+    segments = [seg for seg in (parsed.path or "").split("/") if seg]
+    screen_name = ""
+    tweet_id = ""
+    if len(segments) >= 3 and segments[1] in ("status", "statuses") and re.fullmatch(r"\d{5,25}", segments[2]):
+        screen_name = "" if segments[0] == "i" else segments[0]
+        tweet_id = segments[2]
+    elif (
+        len(segments) >= 4
+        and segments[0] == "i"
+        and segments[1] == "web"
+        and segments[2] in ("status", "statuses")
+        and re.fullmatch(r"\d{5,25}", segments[3])
+    ):
+        tweet_id = segments[3]
+    if not tweet_id:
+        return None
+    canonical = f"https://x.com/{screen_name}/status/{tweet_id}" if screen_name else f"https://x.com/i/status/{tweet_id}"
+    return {"screen_name": screen_name, "tweet_id": tweet_id, "canonical_url": canonical}
+
+
+def _is_x_js_blocked_content(target_url: str, content: str) -> bool:
+    if not content:
+        return False
+    try:
+        host = (urlsplit(target_url).hostname or "").lower()
+    except Exception:
+        return False
+    if host not in _X_STATUS_HOSTS:
+        return False
+    return bool(
+        re.search(
+            r"JavaScript is not available\.|JavaScript is disabled in this browser|Something went wrong, but don['’]t fret",
+            content,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _format_fxtwitter_tweet(tweet: dict, fallback_url: str) -> tuple[str, str, str] | None:
+    if not isinstance(tweet, dict):
+        return None
+    author = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
+    author_name = str(author.get("name") or "").strip()
+    screen_name = str(author.get("screen_name") or "").strip()
+    if author_name and screen_name:
+        author_label = f"{author_name} (@{screen_name})"
+    elif screen_name:
+        author_label = f"@{screen_name}"
+    else:
+        author_label = author_name or "X 用户"
+
+    sections: list[str] = []
+    main_text = str(tweet.get("text") or "").strip()
+    if main_text:
+        sections.append(main_text)
+
+    article = tweet.get("article") if isinstance(tweet.get("article"), dict) else None
+    if article:
+        art_parts: list[str] = []
+        if article.get("title"):
+            art_parts.append(f"# {str(article['title']).strip()}")
+        blocks = ((article.get("content") or {}).get("blocks")) if isinstance(article.get("content"), dict) else None
+        if isinstance(blocks, list) and blocks:
+            block_lines = [str(b.get("text") or "").strip() for b in blocks if isinstance(b, dict) and str(b.get("text") or "").strip()]
+            if block_lines:
+                art_parts.append("\n\n".join(block_lines))
+        elif article.get("preview_text"):
+            art_parts.append(str(article["preview_text"]).strip())
+        art_text = "\n\n".join(art_parts).strip()
+        if art_text and art_text != main_text:
+            sections.append(art_text)
+
+    quote = tweet.get("quote") if isinstance(tweet.get("quote"), dict) else None
+    if quote and quote.get("text"):
+        q_author_obj = quote.get("author") if isinstance(quote.get("author"), dict) else {}
+        q_author = f"@{q_author_obj['screen_name']}" if q_author_obj.get("screen_name") else str(q_author_obj.get("name") or "原帖")
+        q_lines = "\n".join(f"> {line}" for line in str(quote["text"]).strip().splitlines())
+        sections.append(f"引用 {q_author} 的帖子：\n{q_lines}")
+
+    media = tweet.get("media") if isinstance(tweet.get("media"), dict) else {}
+    media_lines: list[str] = []
+    for idx, p in enumerate(media.get("photos") or [], start=1):
+        if not isinstance(p, dict):
+            continue
+        alt = str(p.get("altText") or "").strip()
+        p_url = str(p.get("url") or "").strip()
+        if alt or p_url:
+            media_lines.append(f"- 图片 {idx}{f'（描述：{alt}）' if alt else ''}{f'：{p_url}' if p_url else ''}")
+    for idx, v in enumerate(media.get("videos") or [], start=1):
+        if not isinstance(v, dict):
+            continue
+        v_url = str(v.get("url") or v.get("thumbnail_url") or "").strip()
+        if v_url:
+            media_lines.append(f"- 视频 {idx}：{v_url}")
+    if media_lines:
+        sections.append("附带媒体：\n" + "\n".join(media_lines))
+
+    meta_parts: list[str] = []
+    if tweet.get("created_at"):
+        meta_parts.append(f"发布时间：{tweet['created_at']}")
+    if isinstance(tweet.get("likes"), int):
+        meta_parts.append(f"赞 {tweet['likes']}")
+    if isinstance(tweet.get("retweets"), int):
+        meta_parts.append(f"转 {tweet['retweets']}")
+    if isinstance(tweet.get("replies"), int):
+        meta_parts.append(f"评 {tweet['replies']}")
+    if isinstance(tweet.get("views"), int):
+        meta_parts.append(f"浏览 {tweet['views']}")
+    if meta_parts:
+        sections.append("---\n" + " · ".join(meta_parts))
+
+    content = "\n\n".join(sections).strip()
+    if not content:
+        return None
+    art_title = str((article or {}).get("title") or "").strip()
+    title = f"{art_title} — {author_label}" if art_title else f"{author_label} 的 X 帖子"
+    final_url = str(tweet.get("url") or fallback_url).strip()
+    return final_url, title, content
+
+
+def _format_vxtwitter_tweet(data: dict, fallback_url: str) -> tuple[str, str, str] | None:
+    if not isinstance(data, dict):
+        return None
+    author_name = str(data.get("user_name") or "").strip()
+    screen_name = str(data.get("user_screen_name") or "").strip()
+    if author_name and screen_name:
+        author_label = f"{author_name} (@{screen_name})"
+    elif screen_name:
+        author_label = f"@{screen_name}"
+    else:
+        author_label = author_name or "X 用户"
+
+    sections: list[str] = []
+    main_text = str(data.get("text") or "").strip()
+    if main_text:
+        sections.append(main_text)
+
+    qrt = data.get("qrt") if isinstance(data.get("qrt"), dict) else None
+    if qrt and qrt.get("text"):
+        q_author = f"@{qrt['user_screen_name']}" if qrt.get("user_screen_name") else str(qrt.get("user_name") or "原帖")
+        q_lines = "\n".join(f"> {line}" for line in str(qrt["text"]).strip().splitlines())
+        sections.append(f"引用 {q_author} 的帖子：\n{q_lines}")
+
+    media_lines: list[str] = []
+    for idx, m in enumerate(data.get("media_extended") or [], start=1):
+        if not isinstance(m, dict):
+            continue
+        kind = "视频" if m.get("type") in ("video", "gif") else "图片"
+        alt = str(m.get("altText") or "").strip()
+        m_url = str(m.get("url") or "").strip()
+        if alt or m_url:
+            media_lines.append(f"- {kind} {idx}{f'（描述：{alt}）' if alt else ''}{f'：{m_url}' if m_url else ''}")
+    if media_lines:
+        sections.append("附带媒体：\n" + "\n".join(media_lines))
+
+    meta_parts: list[str] = []
+    if data.get("date"):
+        meta_parts.append(f"发布时间：{data['date']}")
+    if isinstance(data.get("likes"), int):
+        meta_parts.append(f"赞 {data['likes']}")
+    if isinstance(data.get("retweets"), int):
+        meta_parts.append(f"转 {data['retweets']}")
+    if isinstance(data.get("replies"), int):
+        meta_parts.append(f"评 {data['replies']}")
+    if meta_parts:
+        sections.append("---\n" + " · ".join(meta_parts))
+
+    content = "\n\n".join(sections).strip()
+    if not content:
+        return None
+    title = f"{author_label} 的 X 帖子"
+    final_url = str(data.get("tweetURL") or fallback_url).replace("https://twitter.com/", "https://x.com/").strip()
+    return final_url, title, content
+
+
 async def _execute_fetch_url_direct(raw_url: str, start_index: int, tavily_key: str, timeout: float = 20.0) -> str:
     try:
         target_url = _is_safe_public_url(raw_url)
@@ -1060,7 +1261,37 @@ async def _execute_fetch_url_direct(raw_url: str, start_index: int, tavily_key: 
 
     content = ""
     title = ""
-    if tavily_key:
+    parsed_x = _parse_x_status_url(target_url)
+    if parsed_x:
+        fx_url = (
+            f"https://api.fxtwitter.com/{parsed_x['screen_name']}/status/{parsed_x['tweet_id']}"
+            if parsed_x["screen_name"]
+            else f"https://api.fxtwitter.com/status/{parsed_x['tweet_id']}"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=min(12.0, float(timeout)), follow_redirects=True) as client:
+                r = await client.get(fx_url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200:
+                formatted = _format_fxtwitter_tweet((r.json() or {}).get("tweet") or {}, parsed_x["canonical_url"])
+                if formatted:
+                    target_url, title, content = formatted
+        except Exception:
+            pass
+
+        if not content:
+            vx_user = parsed_x["screen_name"] or "Twitter"
+            vx_url = f"https://api.vxtwitter.com/{vx_user}/status/{parsed_x['tweet_id']}"
+            try:
+                async with httpx.AsyncClient(timeout=min(12.0, float(timeout)), follow_redirects=True) as client:
+                    r = await client.get(vx_url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
+                if r.status_code == 200:
+                    formatted = _format_vxtwitter_tweet(r.json() or {}, parsed_x["canonical_url"])
+                    if formatted:
+                        target_url, title, content = formatted
+            except Exception:
+                pass
+
+    if not content and tavily_key:
         try:
             async with httpx.AsyncClient(timeout=min(15.0, float(timeout))) as client:
                 r = await client.post(
@@ -1071,7 +1302,9 @@ async def _execute_fetch_url_direct(raw_url: str, start_index: int, tavily_key: 
             if r.status_code == 200:
                 res_list = (r.json() or {}).get("results") or []
                 if res_list and res_list[0].get("raw_content"):
-                    content = str(res_list[0]["raw_content"])
+                    candidate = str(res_list[0]["raw_content"])
+                    if not _is_x_js_blocked_content(target_url, candidate):
+                        content = candidate
         except Exception:
             pass
 
@@ -1080,7 +1313,8 @@ async def _execute_fetch_url_direct(raw_url: str, start_index: int, tavily_key: 
             async with httpx.AsyncClient(timeout=min(15.0, float(timeout)), follow_redirects=True) as client:
                 r = await client.get(f"https://r.jina.ai/{target_url}", headers={"Accept": "text/plain"})
             if r.status_code == 200 and r.text.strip():
-                content = r.text
+                if not _is_x_js_blocked_content(target_url, r.text):
+                    content = r.text
         except Exception:
             pass
 
@@ -1095,7 +1329,9 @@ async def _execute_fetch_url_direct(raw_url: str, start_index: int, tavily_key: 
                     title = html_lib.unescape(re.sub(r"\s+", " ", title_m.group(1))).strip()
                 cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>[\s\S]*?</\1>", " ", raw_html, flags=re.IGNORECASE)
                 cleaned = re.sub(r"<[^>]+>", " ", cleaned)
-                content = html_lib.unescape(re.sub(r"\s+", " ", cleaned)).strip()
+                candidate = html_lib.unescape(re.sub(r"\s+", " ", cleaned)).strip()
+                if not _is_x_js_blocked_content(target_url, candidate):
+                    content = candidate
         except Exception as exc:
             return json.dumps({"error": f"网页读取失败: {exc}"}, ensure_ascii=False)
 

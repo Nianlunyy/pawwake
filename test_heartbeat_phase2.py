@@ -544,6 +544,38 @@ class HeartbeatPhase2Tests(unittest.TestCase):
                 self.assertFalse(p2["has_more"])
                 self.assertNotIn("next_start_index", p2)
 
+            # 3.5) _execute_fetch_url_direct 支持 X/Twitter 链接走 FxTwitter/VxTwitter 且拦截 JS 不可用占位页
+            def _x_fx_handler(method, url, **kwargs):
+                if url == "https://api.fxtwitter.com/jjbondbuilds/status/2134523590972227816":
+                    return FakeResponse(200, {
+                        "code": 200,
+                        "tweet": {
+                            "url": "https://x.com/JJBondBuilds/status/2134523590972227816",
+                            "text": "Pawwake 后台抓 X 测试正文",
+                            "author": {"name": "JJBond", "screen_name": "JJBondBuilds"},
+                            "likes": 88,
+                        },
+                    })
+                return FakeResponse(404, {})
+
+            with patch("heartbeat_service.httpx.AsyncClient", side_effect=lambda **kw: _MockAsyncClient(_x_fx_handler)):
+                px = json.loads(await heartbeat_service._execute_fetch_url_direct(
+                    "https://x.com/jjbondbuilds/status/2134523590972227816?s=46", 0, "tvly-k"
+                ))
+                self.assertEqual(px["title"], "JJBond (@JJBondBuilds) 的 X 帖子")
+                self.assertIn("Pawwake 后台抓 X 测试正文", px["content"])
+
+            def _x_js_blocked_handler(method, url, **kwargs):
+                if "api.fxtwitter.com" in url or "api.vxtwitter.com" in url or "r.jina.ai" in url or "tavily" in url:
+                    return FakeResponse(502, {})
+                return FakeResponse(200, text="<html><title>X</title><body><h1>JavaScript is not available.</h1></body></html>")
+
+            with patch("heartbeat_service.httpx.AsyncClient", side_effect=lambda **kw: _MockAsyncClient(_x_js_blocked_handler)):
+                px_err = json.loads(await heartbeat_service._execute_fetch_url_direct(
+                    "https://x.com/bob/status/1888888888888888888", 0, "tvly-k"
+                ))
+                self.assertIn("error", px_err)
+
             # 4) _run_heartbeat_tick_locked 多轮 search_web 连续编号 + citations 落库（保 BP1 tools 字节一致）
             now = datetime(2026, 11, 16, 6, 0, tzinfo=timezone.utc)
             stats = {
