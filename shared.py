@@ -251,6 +251,65 @@ HEARTBEAT_WEATHER_LAT = float(os.getenv("HEARTBEAT_WEATHER_LAT", "32.0603"))
 HEARTBEAT_WEATHER_LON = float(os.getenv("HEARTBEAT_WEATHER_LON", "118.7969"))
 HEARTBEAT_SURF_DAILY_LIMIT = max(0, int(os.getenv("HEARTBEAT_SURF_DAILY_LIMIT", "2")))
 HEARTBEAT_SURF_MAX_STEPS = max(2, int(os.getenv("HEARTBEAT_SURF_MAX_STEPS", "5")))
+# 思考等级标准化与排序工具（供主聊天、AGY、心跳共用）
+THINKING_LEVEL_ORDER = {
+    "minimal": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "xhigh": 4,
+}
+
+
+def normalize_thinking_level(value) -> str:
+    """将思考等级归一化为标准值（minimal/low/medium/high/xhigh），非法或空值返回空串。"""
+    if value is None:
+        return ""
+    raw = str(value).strip().lower()
+    if raw in ("x-high", "x_high", "xhigh"):
+        return "xhigh"
+    return raw if raw in THINKING_LEVEL_ORDER else ""
+
+
+def cap_thinking_level(level, max_level) -> str:
+    """按思考等级上限封顶（仅在超过上限时下调，不会抬高原本更低的档位）。"""
+    eff = normalize_thinking_level(level)
+    if not eff:
+        return ""
+    cap = normalize_thinking_level(max_level)
+    if not cap:
+        return eff
+    if THINKING_LEVEL_ORDER[eff] > THINKING_LEVEL_ORDER[cap]:
+        return cap
+    return eff
+
+
+# 运行期记录上游明确返回 400 不支持 xhigh 的模型集合，避免后续每轮重复报错或破坏前缀缓存
+XHIGH_UNSUPPORTED_MODELS: set[str] = set()
+
+
+def _normalize_model_cache_key(model: str | None) -> str:
+    raw = str(model or "").strip().lower()
+    if raw.startswith("google/"):
+        raw = raw[len("google/"):]
+    return raw
+
+
+def is_xhigh_unsupported_model(model: str | None) -> bool:
+    key = _normalize_model_cache_key(model)
+    return bool(key and key in XHIGH_UNSUPPORTED_MODELS)
+
+
+def mark_xhigh_unsupported_model(model: str | None) -> None:
+    key = _normalize_model_cache_key(model)
+    if key:
+        XHIGH_UNSUPPORTED_MODELS.add(key)
+
+
+# 心跳思考等级上限（留空表示跟随主对话不封顶；可设 low/medium/high/xhigh）
+HEARTBEAT_MAX_THINKING_LEVEL = normalize_thinking_level(
+    os.getenv("HEARTBEAT_MAX_THINKING_LEVEL", "")
+)
 # 心跳自发回忆漂移（Perception）触发概率（默认 0.18，控制在 15%~20%；0 = 关闭）
 HEARTBEAT_PERCEPTION_PROBABILITY = max(
     0.0,
@@ -268,8 +327,8 @@ def resolve_heartbeat_session_id() -> str:
 FORCE_STREAM = os.getenv("FORCE_STREAM", "false").lower() == "true"
 
 # 推理/思维链参数（部分客户端走网关时不会自动添加reasoning参数，导致上游不返回thinking数据）
-# 设为 low/medium/high 会在转发请求时注入 reasoning_effort 参数
-REASONING_EFFORT = os.getenv("REASONING_EFFORT", "")
+# 设为 low/medium/high/xhigh 会在转发请求时注入 reasoning_effort / thinking_level 参数
+REASONING_EFFORT = normalize_thinking_level(os.getenv("REASONING_EFFORT", ""))
 
 # 记忆模型专用 API Key（不设则回退到主 API_KEY）
 # 适用于中转站按模型分组、不同模型需要不同 Key 的场景
@@ -304,7 +363,7 @@ SETTINGS_TYPES = {
     "CACHE_SUMMARY_BUDGET_CHARS": lambda value: max(0, int(value)),
     "CACHE_TTL": str,
     "FORCE_STREAM": lambda value: _parse_bool(value),
-    "REASONING_EFFORT": str,
+    "REASONING_EFFORT": normalize_thinking_level,
     "EMBEDDING_API_KEY": str,
     "EMBEDDING_BASE_URL": str,
     "EMBEDDING_MODEL": str,
@@ -336,13 +395,15 @@ SETTINGS_TYPES = {
     "HEARTBEAT_WEATHER_CITY": lambda value: str(value).strip(),
     "HEARTBEAT_SURF_DAILY_LIMIT": lambda value: max(0, min(10, int(value))),
     "HEARTBEAT_SURF_MAX_STEPS": lambda value: max(2, min(10, int(value))),
+    "HEARTBEAT_MAX_THINKING_LEVEL": normalize_thinking_level,
     "HEARTBEAT_PERCEPTION_PROBABILITY": lambda value: max(0.0, min(1.0, float(value))),
     "XHS_COOKIE": lambda value: str(value).strip(),
 }
 SETTINGS_ALLOW_EMPTY = {
     "CACHE_SUMMARY_MODEL", "DEFAULT_MODEL", "MEMORY_API_KEY", "MEMORY_PHRASES",
     "RERANK_MODEL", "RERANK_BASE_URL", "RERANK_API_KEY",
-    "HEARTBEAT_SESSION_ID", "HEARTBEAT_WEATHER_CITY",
+    "REASONING_EFFORT",
+    "HEARTBEAT_SESSION_ID", "HEARTBEAT_WEATHER_CITY", "HEARTBEAT_MAX_THINKING_LEVEL",
     "XHS_COOKIE",
 }
 

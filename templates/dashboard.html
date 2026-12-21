@@ -760,6 +760,17 @@
                         <input type="number" id="set-HEARTBEAT_SURF_MAX_STEPS" class="input" min="2" max="10">
                         <small class="form-hint">额度充足时单次唤醒允许的最大工具步数（代码内受 min(配置, 5) 与 60 秒耗时红线双约束）</small>
                     </div>
+                    <div class="settings-field">
+                        <label>心跳思考等级上限 (HEARTBEAT_MAX_THINKING_LEVEL)</label>
+                        <select id="set-HEARTBEAT_MAX_THINKING_LEVEL" class="input">
+                            <option value="">不限制（跟随主对话）</option>
+                            <option value="low">low</option>
+                            <option value="medium">medium</option>
+                            <option value="high">high</option>
+                            <option value="xhigh">xhigh</option>
+                        </select>
+                        <small class="form-hint">仅在主对话档位高于此上限时封顶下调（例如主对话用 High/X-High 时，心跳可封顶 Medium 省耗时）；留空则完全跟随主对话</small>
+                    </div>
                     <div class="settings-field" style="margin-top:16px; padding:12px 14px; border-radius:10px; background:var(--bg-soft, rgba(128,128,128,0.08)); border:1px solid var(--border-color, rgba(128,128,128,0.18));">
                         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
                             <strong style="font-size:13px;">实时心跳状态概览</strong>
@@ -789,6 +800,7 @@
                             <option value="low">low</option>
                             <option value="medium">medium</option>
                             <option value="high">high</option>
+                            <option value="xhigh">xhigh</option>
                         </select>
                     </div>
                     <div class="settings-field">

@@ -1254,14 +1254,14 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
         print(f"⚡ 强制开启流式传输（FORCE_STREAM=true）")
 
     # 读取 X-Thinking-Level 请求头（提前到 AGY 分流之前，供双轨共用）
-    effective_effort = shared.REASONING_EFFORT
+    effective_effort = shared.normalize_thinking_level(shared.REASONING_EFFORT)
     effort_source = "default"
     req_prefix = f"req={req_id} " if req_id else ""
     try:
         raw_header = request.headers.get("X-Thinking-Level")
         if raw_header is not None:
-            cleaned_header = raw_header.strip().lower()
-            if cleaned_header in {"minimal", "low", "medium", "high", "xhigh"}:
+            cleaned_header = shared.normalize_thinking_level(raw_header)
+            if cleaned_header:
                 effective_effort = cleaned_header
                 effort_source = "header"
             else:
@@ -1270,7 +1270,7 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
                 except Exception:
                     pass
     except Exception as e:
-        effective_effort = shared.REASONING_EFFORT
+        effective_effort = shared.normalize_thinking_level(shared.REASONING_EFFORT)
         effort_source = "default"
         try:
             logger.warning(f"⚠️ {req_prefix}读取 X-Thinking-Level 头异常: {e}，沿用默认")
@@ -1288,7 +1288,11 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             fb_body["model"] = fb_model
             if shared.is_vertex_endpoint() and "/" not in fb_body["model"]:
                 fb_body["model"] = f"google/{fb_body['model']}"
-            fb_effort = "high" if effective_effort == "xhigh" else effective_effort
+            fb_effort = (
+                "high"
+                if effective_effort == "xhigh" and shared.is_xhigh_unsupported_model(fb_body["model"])
+                else effective_effort
+            )
             if fb_effort:
                 fb_body.pop("reasoning_effort", None)
                 fb_body.pop("google", None)
@@ -1602,8 +1606,13 @@ async def _chat_completions_body(request: Request, pending_reminder_claims: list
             print(f"🏷️ 已补全 Vertex publisher 前缀: model={body['model']}")
 
     # 注入推理参数（解决客户端走网关时不带reasoning参数的问题）
-    if effective_effort == "xhigh":
+    # 仅当模型已在运行期被上游 400 标记为不支持 xhigh 时，才静默降级为 high（保前缀缓存稳定）
+    if effective_effort == "xhigh" and shared.is_xhigh_unsupported_model(body.get("model") or model):
         effective_effort = "high"
+        try:
+            print(f"🧠 {req_prefix}模型 {model} 已记录不支持 xhigh，自动降级为 high（保前缀缓存）", flush=True)
+        except Exception:
+            pass
 
     if effective_effort and not skip_conversation_log:
         body.pop("reasoning_effort", None)
@@ -1927,18 +1936,61 @@ def _parse_retry_after(v):
         return None  # 日期串等格式：回退默认退避
 
 
+def _body_uses_xhigh(body) -> bool:
+    """判断即将发往上游的请求体是否配置了 xhigh 思考档位。"""
+    if not isinstance(body, dict):
+        return False
+    if str(body.get("reasoning_effort") or "").strip().lower() == "xhigh":
+        return True
+    google_cfg = body.get("google")
+    if isinstance(google_cfg, dict):
+        tc = google_cfg.get("thinking_config")
+        if isinstance(tc, dict) and str(tc.get("thinking_level") or "").strip().lower() == "xhigh":
+            return True
+    return False
+
+
+def _downgrade_body_xhigh_to_high(body: dict) -> dict:
+    """浅拷贝请求体并将 xhigh 思考档位降级为 high（不改动 messages 等前缀内容）。"""
+    new_body = dict(body)
+    if str(new_body.get("reasoning_effort") or "").strip().lower() == "xhigh":
+        new_body["reasoning_effort"] = "high"
+    google_cfg = new_body.get("google")
+    if isinstance(google_cfg, dict) and isinstance(google_cfg.get("thinking_config"), dict):
+        tc = dict(google_cfg["thinking_config"])
+        if str(tc.get("thinking_level") or "").strip().lower() == "xhigh":
+            tc["thinking_level"] = "high"
+            new_google = dict(google_cfg)
+            new_google["thinking_config"] = tc
+            new_body["google"] = new_google
+    return new_body
+
+
+def _is_xhigh_unsupported_400(error_text: str) -> bool:
+    """判断 400 报错是否因模型不支持 xhigh 思考档位导致。"""
+    low = str(error_text or "").lower()
+    if not low:
+        return False
+    return any(
+        kw in low
+        for kw in ("xhigh", "thinking_level", "thinking level", "thinking_config", "reasoning_effort")
+    )
+
+
 async def _send_stream_with_429_retry(client, url, headers, body, max_retries=2, req_id: str = ""):
-    """仅上游 429 时，在向客户端输出任何字节之前退避重试。
+    """仅上游 429 时退避重试；若携带 xhigh 触发模型不支持 400，则自动降级 high 重试 1 次并记录。
     返回 (最后一次 response, 已重试次数)，调用方负责 aclose。"""
     delays = (2.0, 4.0)
     attempt = 0
+    xhigh_downgraded = False
+    active_body = body
     rid = req_id or (str(body.get("req_id") or "") if isinstance(body, dict) else "")
     req_prefix = f"req={rid} " if rid else ""
     warn_timeout = float(os.getenv("UPSTREAM_SLOW_WARN_TIMEOUT", "60.0"))
     timeout_desc = f"{int(warn_timeout)}s" if warn_timeout.is_integer() else f"{warn_timeout:g}s"
     while True:
         attempt_num = attempt + 1
-        req = client.build_request("POST", url, headers=headers, json=body)
+        req = client.build_request("POST", url, headers=headers, json=active_body)
 
         async def _warn_slow():
             try:
@@ -1962,6 +2014,22 @@ async def _send_stream_with_429_retry(client, url, headers, body, max_retries=2,
         except Exception as e:
             logger.warning("Header wait diagnostic failed: %s", e)
 
+        if response.status_code == 400 and not xhigh_downgraded and _body_uses_xhigh(active_body):
+            try:
+                err_bytes = await response.aread()
+                err_text = err_bytes.decode("utf-8", errors="replace") if isinstance(err_bytes, (bytes, bytearray)) else str(err_bytes or "")
+            except Exception:
+                err_text = ""
+            if _is_xhigh_unsupported_400(err_text):
+                await response.aclose()
+                target_model = active_body.get("model") if isinstance(active_body, dict) else ""
+                shared.mark_xhigh_unsupported_model(target_model)
+                active_body = _downgrade_body_xhigh_to_high(active_body)
+                xhigh_downgraded = True
+                print(f"⚠️ {req_prefix}模型 {target_model} 不支持 xhigh（400），自动降级为 high 重试并记住", flush=True)
+                continue
+            return response, attempt
+
         if response.status_code != 429 or attempt >= max_retries:
             return response, attempt
         try:
@@ -1976,14 +2044,25 @@ async def _send_stream_with_429_retry(client, url, headers, body, max_retries=2,
 
 
 async def _post_chat_completion_with_429_retry(client, url, api_key, body, tag="兜底", max_retries=2, req_id: str = ""):
-    """针对兜底阶段非流式请求的 429 退避重试（仅上游 429 时触发）。
+    """针对非流式请求的 429 退避重试，以及 xhigh 触发模型不支持 400 时的自动降级 high 重试。
     返回最后一次 response。"""
     delays = (2.0, 4.0)
     attempt = 0
+    xhigh_downgraded = False
+    active_body = body
     rid = req_id or (str(body.get("req_id") or "") if isinstance(body, dict) else "")
     req_prefix = f"req={rid} " if rid else ""
     while True:
-        resp = await shared.post_chat_completion(client, url, api_key, body)
+        resp = await shared.post_chat_completion(client, url, api_key, active_body)
+        if resp.status_code == 400 and not xhigh_downgraded and _body_uses_xhigh(active_body):
+            err_text = getattr(resp, "text", "") or ""
+            if _is_xhigh_unsupported_400(err_text):
+                target_model = active_body.get("model") if isinstance(active_body, dict) else ""
+                shared.mark_xhigh_unsupported_model(target_model)
+                active_body = _downgrade_body_xhigh_to_high(active_body)
+                xhigh_downgraded = True
+                print(f"⚠️ {req_prefix}[{tag}] 模型 {target_model} 不支持 xhigh（400），自动降级为 high 重试并记住", flush=True)
+                continue
         if resp.status_code != 429 or attempt >= max_retries:
             if attempt > 0 and resp.status_code == 200:
                 print(f"✅ [{tag}] 429 重试成功（第 {attempt} 次）", flush=True)

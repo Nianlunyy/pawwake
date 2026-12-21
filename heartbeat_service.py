@@ -1610,7 +1610,13 @@ async def _run_heartbeat_tick_locked(
     if snapshot_tools:
         base_req_body["tools"] = snapshot_tools
 
-    effective_effort = envelope.get("thinking_level") or shared.REASONING_EFFORT
+    raw_effort = shared.normalize_thinking_level(envelope.get("thinking_level") or shared.REASONING_EFFORT)
+    effective_effort = shared.cap_thinking_level(
+        raw_effort,
+        getattr(shared, "HEARTBEAT_MAX_THINKING_LEVEL", ""),
+    )
+    if effective_effort == "xhigh" and shared.is_xhigh_unsupported_model(model):
+        effective_effort = "high"
     if effective_effort:
         if shared.is_vertex_endpoint():
             base_req_body["google"] = {

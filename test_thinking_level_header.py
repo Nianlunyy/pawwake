@@ -75,6 +75,7 @@ class _MockStreamResponse:
 class TestThinkingLevelHeader(unittest.TestCase):
     def setUp(self):
         chat_routes._LAST_REQUEST_CACHE.clear()
+        shared.XHIGH_UNSUPPORTED_MODELS.clear()
         self.vertex_url = (
             "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/l/"
             "publishers/google/models/gemini-2.5-flash:predict"
@@ -83,6 +84,7 @@ class TestThinkingLevelHeader(unittest.TestCase):
 
     def tearDown(self):
         chat_routes._LAST_REQUEST_CACHE.clear()
+        shared.XHIGH_UNSUPPORTED_MODELS.clear()
 
     def test_1_no_header_uses_default(self):
         """1 不带头 → 沿用默认档"""
@@ -523,6 +525,153 @@ class TestThinkingLevelHeader(unittest.TestCase):
             "low",
             "兜底阶段一必须强制 low，即使请求头传入了 high",
         )
+
+    def test_10_xhigh_header_vertex_and_alias(self):
+        """10 X-Thinking-Level: xhigh / x-high 在 Vertex 通道透传为 xhigh"""
+        for hdr_val in ("xhigh", "  X-High  ", "x_high"):
+            req_body = {
+                "model": "google/gemini-helium",
+                "messages": [{"role": "user", "content": "测试 xhigh"}],
+                "stream": False,
+                "req_id": f"t10_{hdr_val.strip()}",
+            }
+            request = _make_mock_request(req_body, headers={"X-Thinking-Level": hdr_val})
+            captured_payloads = []
+
+            async def mock_post(client, url, api_key, payload):
+                captured_payloads.append(dict(payload))
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+                return resp
+
+            with patch("sys.stdout", io.StringIO()):
+                with patch.object(shared, "REASONING_EFFORT", "high"):
+                    with patch.object(shared, "API_BASE_URL", self.vertex_url):
+                        with patch.object(shared, "API_KEY", "test-key"):
+                            with patch.object(shared, "get_vertex_access_token", return_value="mock-token"):
+                                with patch.object(shared, "DATABASE_ENABLED", False):
+                                    with patch.object(shared, "CACHE_PARTITION_ENABLED", False):
+                                        with patch("shared.post_chat_completion", side_effect=mock_post):
+                                            asyncio.run(chat_routes._chat_completions_inner(request))
+
+            self.assertEqual(len(captured_payloads), 1)
+            self.assertEqual(
+                captured_payloads[0]["google"]["thinking_config"]["thinking_level"],
+                "xhigh",
+                f"头值 {hdr_val!r} 应归一化并透传为 xhigh",
+            )
+
+    def test_11_xhigh_400_nonstream_downgrade_and_remember(self):
+        """11 非流式模型不支持 xhigh 返回 400 -> 自动降级 high 重试，且记住该模型后续直接发 high"""
+        captured_payloads = []
+
+        async def mock_post(client, url, api_key, payload):
+            captured_payloads.append(json.loads(json.dumps(payload)))
+            lvl = (payload.get("google") or {}).get("thinking_config", {}).get("thinking_level")
+            resp = MagicMock()
+            if lvl == "xhigh":
+                resp.status_code = 400
+                resp.text = '{"error":{"message":"Thinking level XHIGH is not supported for this model"}}'
+                return resp
+            resp.status_code = 200
+            resp.json.return_value = {
+                "choices": [{"message": {"role": "assistant", "content": "降级成功"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            }
+            return resp
+
+        req1 = _make_mock_request(
+            {"model": "gemini-3.1-pro-preview", "messages": [{"role": "user", "content": "第一轮"}], "stream": False, "req_id": "t11_1"},
+            headers={"X-Thinking-Level": "xhigh"},
+        )
+        req2 = _make_mock_request(
+            {"model": "google/gemini-3.1-pro-preview", "messages": [{"role": "user", "content": "第二轮"}], "stream": False, "req_id": "t11_2"},
+            headers={"X-Thinking-Level": "xhigh"},
+        )
+
+        with patch("sys.stdout", io.StringIO()):
+            with patch.object(shared, "REASONING_EFFORT", "high"):
+                with patch.object(shared, "API_BASE_URL", self.vertex_url):
+                    with patch.object(shared, "API_KEY", "test-key"):
+                        with patch.object(shared, "get_vertex_access_token", return_value="mock-token"):
+                            with patch.object(shared, "DATABASE_ENABLED", False):
+                                with patch.object(shared, "CACHE_PARTITION_ENABLED", False):
+                                    with patch("shared.post_chat_completion", side_effect=mock_post):
+                                        r1 = asyncio.run(chat_routes._chat_completions_inner(req1))
+                                        r2 = asyncio.run(chat_routes._chat_completions_inner(req2))
+
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        # 第一轮 2 次请求（xhigh 400 -> high 200），第二轮直接 1 次请求（high 200）
+        self.assertEqual(len(captured_payloads), 3)
+        self.assertEqual(captured_payloads[0]["google"]["thinking_config"]["thinking_level"], "xhigh")
+        self.assertEqual(captured_payloads[1]["google"]["thinking_config"]["thinking_level"], "high")
+        self.assertEqual(captured_payloads[2]["google"]["thinking_config"]["thinking_level"], "high")
+        self.assertTrue(shared.is_xhigh_unsupported_model("gemini-3.1-pro-preview"))
+
+    def test_12_xhigh_400_stream_downgrade_and_remember(self):
+        """12 流式模型不支持 xhigh 返回 400 -> 自动降级 high 重试并记住模型"""
+        sent_levels = []
+
+        class _Err400StreamResp(_MockStreamResponse):
+            async def aread(self):
+                return b'{"error":{"message":"Thinking level XHIGH is not supported for this model"}}'
+
+        ok_sse = [
+            'data: {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}]}',
+            'data: [DONE]',
+        ]
+
+        async def mock_stream_send(req, stream=True):
+            payload = json.loads(req.content.decode("utf-8"))
+            lvl = (payload.get("google") or {}).get("thinking_config", {}).get("thinking_level")
+            sent_levels.append(lvl)
+            if lvl == "xhigh":
+                return _Err400StreamResp(400)
+            return _MockStreamResponse(200, sse_lines=ok_sse)
+
+        req = _make_mock_request(
+            {"model": "gemini-3-flash-preview", "messages": [{"role": "user", "content": "流式测试"}], "stream": True, "req_id": "t12_1"},
+            headers={"X-Thinking-Level": "xhigh"},
+        )
+
+        async def run_flow():
+            resp = await chat_routes._chat_completions_inner(req)
+            chunks = []
+            async for chunk in resp.body_iterator:
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+        with patch("sys.stdout", io.StringIO()):
+            with patch.object(shared, "REASONING_EFFORT", "high"):
+                with patch.object(shared, "API_BASE_URL", self.vertex_url):
+                    with patch.object(shared, "API_KEY", "test-key"):
+                        with patch.object(shared, "get_vertex_access_token", return_value="mock-token"):
+                            with patch.object(shared, "DATABASE_ENABLED", False):
+                                with patch.object(shared, "CACHE_PARTITION_ENABLED", False):
+                                    with patch("httpx.AsyncClient.send", side_effect=mock_stream_send):
+                                        body_bytes = asyncio.run(run_flow())
+
+        self.assertEqual(sent_levels, ["xhigh", "high"])
+        self.assertIn(b"hello", body_bytes)
+        self.assertTrue(shared.is_xhigh_unsupported_model("gemini-3-flash-preview"))
+
+    def test_13_heartbeat_max_thinking_level_cap(self):
+        """13 心跳思考等级上限封顶逻辑与设置注册校验"""
+        self.assertEqual(shared.cap_thinking_level("xhigh", "medium"), "medium")
+        self.assertEqual(shared.cap_thinking_level("high", "medium"), "medium")
+        self.assertEqual(shared.cap_thinking_level("medium", "medium"), "medium")
+        self.assertEqual(shared.cap_thinking_level("low", "medium"), "low")
+        self.assertEqual(shared.cap_thinking_level("xhigh", ""), "xhigh")
+        self.assertEqual(shared.cap_thinking_level("", "medium"), "")
+        self.assertEqual(shared.SETTINGS_TYPES["HEARTBEAT_MAX_THINKING_LEVEL"]("X-High"), "xhigh")
+        self.assertEqual(shared.SETTINGS_TYPES["HEARTBEAT_MAX_THINKING_LEVEL"](""), "")
+        self.assertIn("HEARTBEAT_MAX_THINKING_LEVEL", shared.SETTINGS_ALLOW_EMPTY)
+        self.assertIn("REASONING_EFFORT", shared.SETTINGS_ALLOW_EMPTY)
 
 
 if __name__ == "__main__":

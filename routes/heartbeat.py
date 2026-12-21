@@ -236,6 +236,7 @@ async def api_heartbeat_status():
             "daily_surf_count": daily_surf_count,
             "surf_daily_limit": surf_daily_limit,
             "surf_max_steps": surf_max_steps,
+            "max_thinking_level": getattr(shared, "HEARTBEAT_MAX_THINKING_LEVEL", ""),
             "surf_quota_remaining": surf_quota_remaining,
             "cooling_topics": cooling_topics,
             "tavily_ready": tavily_ready,
