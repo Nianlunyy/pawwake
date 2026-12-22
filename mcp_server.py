@@ -3,6 +3,7 @@
 import json
 import os
 from datetime import date, datetime
+from pathlib import Path
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -796,6 +797,48 @@ async def deliver_to_frontend(
     }
 
 
+_JOURNAL_PAGE_ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "journal_page"
+_JOURNAL_PAGE_CACHE: dict[str, str] = {}
+
+
+def _read_journal_page_asset(filename: str) -> str:
+    cached = _JOURNAL_PAGE_CACHE.get(filename)
+    if cached is not None:
+        return cached
+    target = _JOURNAL_PAGE_ASSETS_DIR / filename
+    if not target.is_file():
+        return ""
+    text = target.read_text(encoding="utf-8")
+    _JOURNAL_PAGE_CACHE[filename] = text
+    return text
+
+
+@server.tool(
+    description=(
+        "查阅水彩手帐页（journal-page）的完整绘制指南、Canvas 工具箱 API 与参考示例。"
+        "当你想亲手画一整页水彩手帐送给阿狸留念（需要输出 ```journal-page 代码块）之前调用一次即可；"
+        "日常聊天或只做普通互动小卡（cuplivo-ui）时不需要调用。传 include_example=false 可只看指南不带示例代码。"
+    )
+)
+async def get_journal_page_guide(include_example: bool = True) -> dict:
+    guide = _read_journal_page_asset("guide.md")
+    if not guide:
+        return {
+            "error": "未找到手帐页绘制指南资产",
+            "notice": "手帐画册暂时没翻到，请用你平时的语气自然地和阿狸聊，或者改做一个互动小卡片。",
+        }
+    result: dict = {
+        "code_fence": "journal-page",
+        "canvas_size": "1080x1440",
+        "guide": guide,
+    }
+    if include_example:
+        example = _read_journal_page_asset("example_scene.js")
+        if example:
+            result["example_scene"] = example
+    return result
+
+
 http_app = server.streamable_http_app(
     streamable_http_path="/",
     stateless_http=True,
@@ -826,6 +869,7 @@ _INTERNAL_SHARED_TOOLS = (
     (read_xiaohongshu_note, "读取阿狸分享的小红书笔记内容（支持 xhslink 短链、xiaohongshu.com 链接或分享文案），返回标题、作者、标签与正文摘录。"),
     (browse_xiaohongshu, "逛一逛小红书：不传 keyword 时看首页推荐流，传 keyword 时按关键词搜索笔记（sort 可选 general/time/hot）。"),
     (get_xiaohongshu_user_notes, "查看指定小红书主页的最新笔记列表（支持主页链接、xhslink 短链或 user_id）。"),
+    (get_journal_page_guide, "查阅水彩手帐页（journal-page）的完整绘制指南、Canvas 工具箱 API 与参考示例。当你想亲手画一整页水彩手帐送给阿狸留念前调用一次即可；日常闲聊或做普通互动小卡时无需调用。"),
 )
 
 for _fn, _desc in _INTERNAL_SHARED_TOOLS:

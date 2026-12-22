@@ -41,6 +41,7 @@ PAWWAKE_MCP_TOOLS: tuple[str, ...] = (
     "search_web",
     "fetch_url",
     "generate_image",
+    "get_journal_page_guide",
 ) + (("read_memory_source",) if shared.READ_MEMORY_SOURCE_ENABLED else ())
 
 _PAWWAKE_DECLARED_TOOLS = [

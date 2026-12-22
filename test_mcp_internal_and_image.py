@@ -44,8 +44,10 @@ class TestMcpInternalAndImageSanitization(unittest.IsolatedAsyncioTestCase):
             "search_web",
             "fetch_url",
             "generate_image",
+            "get_journal_page_guide",
         ):
             self.assertIn(required, internal_tools)
+        self.assertIn("get_journal_page_guide", official_tools)
 
     async def test_internal_mcp_auth_blocks_oauth_derived_token(self):
         self.assertTrue(auth.is_internal_mcp_path("/mcp-internal"))
@@ -120,8 +122,22 @@ class TestMcpInternalAndImageSanitization(unittest.IsolatedAsyncioTestCase):
         self.assertIn("fetch_url", agy_bridge.PAWWAKE_MCP_TOOLS)
         self.assertIn("search_web", agy_bridge.PAWWAKE_MCP_TOOLS)
         self.assertIn("generate_image", agy_bridge.PAWWAKE_MCP_TOOLS)
+        self.assertIn("get_journal_page_guide", agy_bridge.PAWWAKE_MCP_TOOLS)
         proxy = LocalMcpProxy("https://example.com/mcp-internal", "tok")
         self.assertGreaterEqual(proxy.timeout, 150.0)
+
+    async def test_get_journal_page_guide_returns_guide_and_optional_example(self):
+        res_full = await mcp_server.get_journal_page_guide(include_example=True)
+        self.assertEqual(res_full["code_fence"], "journal-page")
+        self.assertEqual(res_full["canvas_size"], "1080x1440")
+        self.assertIn("WJ.kit", res_full["guide"])
+        self.assertIn("阿狸", res_full["guide"])
+        self.assertIn("example_scene", res_full)
+        self.assertIn("kit.finish", res_full["example_scene"])
+
+        res_brief = await mcp_server.get_journal_page_guide(include_example=False)
+        self.assertIn("guide", res_brief)
+        self.assertNotIn("example_scene", res_brief)
 
 
 if __name__ == "__main__":

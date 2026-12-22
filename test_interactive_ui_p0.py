@@ -110,6 +110,38 @@ class InteractiveUiP0Tests(unittest.TestCase):
         middle_tag = "[ui-state #0: {}] 是刚才的状态，但后面还有正文"
         self.assertEqual(partition_engine.strip_ui_state_suffix(middle_tag), middle_tag)
 
+    def test_fold_historical_supports_journal_page_and_js_title(self):
+        journal_1 = (
+            "给你画了一页雨天手帐：\n"
+            "```journal-page\n"
+            "// title: Rainy Sunday\n"
+            "// seed: 5\n"
+            "const kit = WJ.kit(J, WC);\n"
+            "kit.finish(0.13);\n"
+            "```\n"
+            "希望你喜欢。"
+        )
+        journal_untitled = "```journal-page\nconst kit = WJ.kit(J, WC);\n```"
+        msgs = [
+            {"role": "assistant", "content": journal_1},
+            {"role": "assistant", "content": journal_untitled},
+            {"role": "assistant", "content": CARD_2},
+        ]
+        folded = partition_engine.fold_historical_interactive_ui_messages(msgs)
+        self.assertIn("[曾绘制手帐页：Rainy Sunday（源码已折叠）]", folded[0]["content"])
+        self.assertNotIn("WJ.kit", folded[0]["content"])
+        self.assertEqual(
+            folded[1]["content"],
+            "[曾绘制手帐页：未命名手帐页（源码已折叠）]",
+        )
+        self.assertEqual(folded[2]["content"], CARD_2)
+
+        # 继续对话未出新卡片，前缀字节完全不变
+        folded_next = partition_engine.fold_historical_interactive_ui_messages(
+            msgs + [{"role": "user", "content": "好看！"}]
+        )
+        self.assertEqual(folded_next[:3], folded[:3])
+
 
 class InteractiveUiP0AsyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_generate_summary_folds_all_ui_cards_and_strips_ui_state(self):

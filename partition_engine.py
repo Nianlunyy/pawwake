@@ -95,10 +95,12 @@ def _strip_cache_control(messages: list):
 # ============================================================
 
 INTERACTIVE_UI_BLOCK_RE = re.compile(
-    r"```(?:cuplivo-ui|html-preview)(?:[ \t]*\r?\n(?P<code>[\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))|[ \t]+(?P<inline_code>[^\r\n]*?)```)",
+    r"```(?P<lang>cuplivo-ui|html-preview|journal-page)(?:[ \t]*\r?\n(?P<code>[\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))|[ \t]+(?P<inline_code>[^\r\n]*?)```)",
     re.IGNORECASE,
 )
 INTERACTIVE_UI_COMMENT_TITLE_RE = re.compile(r"<!--\s*title\s*:\s*(.+?)\s*-->", re.IGNORECASE)
+INTERACTIVE_UI_JS_TITLE_RE = re.compile(r"(?:^|\r?\n)[ \t]*//[ \t]*title[ \t]*:[ \t]*([^\r\n]+)", re.IGNORECASE)
+INTERACTIVE_UI_JS_BLOCK_TITLE_RE = re.compile(r"/\*\s*title\s*:\s*(.+?)\s*\*/", re.IGNORECASE)
 INTERACTIVE_UI_TAG_TITLE_RE = re.compile(r"<title[^>]*>([^<]{1,80})</title>", re.IGNORECASE)
 UI_STATE_SUFFIX_RE = re.compile(r"\n*\[ui-state\s+#\d+(?::\s*[\s\S]*?)?\]\s*$")
 MESSAGE_QUOTE_PREFIX_RE = re.compile(
@@ -110,28 +112,48 @@ def _match_interactive_code(match) -> str:
     return match.group("code") or match.group("inline_code") or ""
 
 
-def extract_interactive_ui_title(code: str) -> str:
-    """从互动卡片 HTML 源码中提取标题（优先 <!-- title: xxx -->，其次 <title>）。"""
+def _match_interactive_lang(match) -> str:
+    return str(match.group("lang") or "").strip().lower()
+
+
+def extract_interactive_ui_title(code: str, lang: str = "") -> str:
+    """从互动卡片 HTML 或手帐页 JS 源码中提取标题。"""
+    clean_lang = str(lang or "").strip().lower()
+    default_title = "未命名手帐页" if clean_lang == "journal-page" else "未命名卡片"
     if not code:
-        return "未命名卡片"
-    match = INTERACTIVE_UI_COMMENT_TITLE_RE.search(code) or INTERACTIVE_UI_TAG_TITLE_RE.search(code)
+        return default_title
+    if clean_lang == "journal-page":
+        match = (
+            INTERACTIVE_UI_JS_TITLE_RE.search(code)
+            or INTERACTIVE_UI_JS_BLOCK_TITLE_RE.search(code)
+            or INTERACTIVE_UI_COMMENT_TITLE_RE.search(code)
+        )
+    else:
+        match = (
+            INTERACTIVE_UI_COMMENT_TITLE_RE.search(code)
+            or INTERACTIVE_UI_TAG_TITLE_RE.search(code)
+            or INTERACTIVE_UI_JS_TITLE_RE.search(code)
+        )
     if not match:
-        return "未命名卡片"
+        return default_title
     title = re.sub(r"\s+", " ", match.group(1)).strip()
-    return title[:80] if title else "未命名卡片"
+    return title[:80] if title else default_title
 
 
-def _interactive_ui_placeholder(code: str) -> str:
-    title = extract_interactive_ui_title(code)
+def _interactive_ui_placeholder(code: str, lang: str = "") -> str:
+    clean_lang = str(lang or "").strip().lower()
+    title = extract_interactive_ui_title(code, clean_lang)
+    if clean_lang == "journal-page":
+        return f"[曾绘制手帐页：{title}（源码已折叠）]"
     return f"[曾生成互动界面：{title}（源码已折叠）]"
 
 
 def fold_all_interactive_ui_blocks(text: str) -> str:
-    """折叠文本中所有 cuplivo-ui / html-preview 代码块。"""
+    """折叠文本中所有 cuplivo-ui / html-preview / journal-page 代码块。"""
     if not text or not isinstance(text, str):
         return text
     return INTERACTIVE_UI_BLOCK_RE.sub(
-        lambda m: _interactive_ui_placeholder(_match_interactive_code(m)),
+        lambda m: _interactive_ui_placeholder(_match_interactive_code(m), _match_interactive_lang(m)),
         text,
     )
 
@@ -221,7 +243,7 @@ def fold_historical_interactive_ui_messages(messages: list) -> list:
                         and m.start() == last_location[2]
                     ):
                         return m.group(0)
-                    return _interactive_ui_placeholder(_match_interactive_code(m))
+                    return _interactive_ui_placeholder(_match_interactive_code(m), _match_interactive_lang(m))
                 return INTERACTIVE_UI_BLOCK_RE.sub(_repl, text)
 
             new_content = _fold_text(content)
@@ -245,7 +267,7 @@ def fold_historical_interactive_ui_messages(messages: list) -> list:
                             and m.start() == last_location[2]
                         ):
                             return m.group(0)
-                        return _interactive_ui_placeholder(_match_interactive_code(m))
+                        return _interactive_ui_placeholder(_match_interactive_code(m), _match_interactive_lang(m))
 
                     new_text = INTERACTIVE_UI_BLOCK_RE.sub(_repl_block, old_text)
                     if new_text != old_text:
