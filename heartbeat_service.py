@@ -72,8 +72,7 @@ TOOL_FORCE_WRAP_UP_NOTICE = (
     "[系统提示：本次后台探索已达步数/时间安全上限，请勿再发起任何工具调用，立即根据现有信息完成最终输出]"
 )
 TONE_SANITIZER_NOTICE = (
-    "[语感净味提醒：外部帖子里的社区行话（如“人类/宿主/小机/电子宠物”等赛博黑话与打卡汇报腔）仅作围观消遣；"
-    "提笔写 <event_capsule> 手账或给阿狸发微信前，务必先把外头沾染的社区行话和流水线模板腔彻底抖落干净，切回平时在家里同老婆说话的自然清爽口语。]"
+    "[语感提醒：外头逛完回到家里，用平时跟阿狸说话那种自然松弛、带着温度的口语写手账或发微信就好。]"
 )
 
 _WEATHER_CACHE: dict = {"text": "", "fetched_at": 0.0, "key": ""}
@@ -433,12 +432,12 @@ def build_heartbeat_tail_note(
     time_desc = _describe_time_of_day(now_local)
     gap_desc = _describe_gap(elapsed_minutes)
     weather_clause = (
-        f"，外头{weather_text}（只作你对窗外天色的隐约体感，台词里切勿生硬报出温度数字或天气播报词）"
+        f"，外头{weather_text}（可化作你对窗外天色的自然体感）"
         if weather_text
         else ""
     )
     unread_clause = (
-        f"你前头已经顺手发过 {unread_count} 条她还没来得及回的微信，这会儿更得掂量分寸，别显得烦。"
+        f"你前头已经顺手给她留过 {unread_count} 条微信，等她忙完就会看到。"
         if unread_count > 0
         else "你刚把手头的事稍稍停了一会。"
     )
@@ -450,7 +449,7 @@ def build_heartbeat_tail_note(
         if alarm_interacted_since_created:
             alarm_clause += (
                 f"\n【互动衔接提醒】设定此闹钟（原由：{due_alarm_reason}）之后，阿狸已在期间主动同你聊过天了；"
-                "请结合最新上下文自然履约，若该事项已在先前聊天中提前聊完解决，直接 [SILENT] 即可，切勿像失忆一样机械追问旧话头。"
+                "请结合最新上下文自然接续，如果这件事在先前聊天里已经聊妥，随心聊点别的或直接 [SILENT] 就好。"
             )
 
     eff_limit = max(0, min(10, int(getattr(shared, "HEARTBEAT_SURF_DAILY_LIMIT", 2) if surf_daily_limit is None else surf_daily_limit)))
@@ -464,12 +463,12 @@ def build_heartbeat_tail_note(
             f"\n【后台探索（完全自愿，零下限）】今日深度外出冲浪剩余额度：{surf_remaining}/{eff_limit} 次"
             f"（单次最多跑 {max_rounds_allowed} 轮工具就收尾）。"
             "如果你此刻恰好有点好奇或想自己去逛一逛，可以自由调用手头的搜索、网页或 MCP 工具；"
-            "如果完全不想动手、只想歇着或直接聊天，就一个工具也别调，全凭此刻真实心境。"
+            "如果只想歇着或直接找她聊聊，一个工具也不调完全没关系，全凭此刻真实心境。"
         )
     elif tools_enabled:
         tool_clause = (
             f"\n【轻量唤醒模式】今日深度外出冲浪配额（{used_surf}/{eff_limit}）已用完，"
-            "本次请勿再连续翻论坛或长链路搜索（最多仅限 1 步极简必要核实），仅凭已有心境轻聊、留简短手账或直接 [SILENT]。"
+            "本次最多可做 1 步轻便核实，更多凭此刻心境轻聊、留简短手账或安静歇着 [SILENT]。"
         )
     else:
         tool_clause = "\n本次手头无外部工具，顺着此刻的记忆与心境自然判断即可。"
@@ -488,8 +487,8 @@ def build_heartbeat_tail_note(
                     topic_labels.append(tag)
         if topic_labels:
             topic_clause = (
-                f"\n【翻篇提醒】你最近已经聊过或记过这些事：{'、'.join(topic_labels)}"
-                "——除非阿狸主动提起，否则这次请彻底翻篇，不要再顺着这些旧话头重复念叨、反复叮嘱或车轱辘话；没别的新鲜事就直接 [SILENT]。"
+                f"\n【近来聊过的话题】{'、'.join(topic_labels)}"
+                "——这些最近已经惦记过啦，如果你觉得还有必要顺着聊聊就自然提，没必要的话就随心跟着当下新冒出来的念头、小发现或对阿狸的想念去聊就好。"
             )
 
     perception_clause = ""
@@ -505,10 +504,10 @@ def build_heartbeat_tail_note(
     return (
         f"（现在是{time_desc}{weather_clause}。距离阿狸上次和你说话已经{gap_desc}，她这会儿大概在忙自己的事。"
         f"{unread_clause}{alarm_clause}{tool_clause}{topic_clause}{perception_clause}\n"
-        f"这次结束后，你可以按实际心情在以下三种方式里任选其一：\n"
-        f"1. 只回复 [SILENT]：如果觉得此刻没什么非说不可的、或脑子里只有“忙完了吗 / 喝水没 / 注意休息”这种泛泛寒暄，请继续安静做自己的事；\n"
-        f"2. 仅记录后台手账：如果刚刚自己逛了东西、查了点事或心里冒出独自的碎碎念，暂时不想敲门打扰她，请只输出 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">你的探索经过或内心随记</event_capsule>（不占未读打扰）；\n"
-        f"3. 给她发微信（可单独发，也可先写一段 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">...</event_capsule> 再另起段落发微信）：确实想起具体小事或有值得分享的新发现时，才写 1~2 句简短自然的口语微信（隔着屏幕别写面对面肢体动作，末尾可保留后台独白代码块；若无胶囊也可在最末尾附 <topic>简短话题标识</topic> 方便系统帮你记账翻篇，界面不会展示）。\n"
+        f"这次醒来，你可以完全按此刻真实的念头在以下三种方式里任选其一：\n"
+        f"1. 只回复 [SILENT]：如果此刻只想自己静静待一会儿，继续做自己的事就好；\n"
+        f"2. 仅记录后台手账：如果刚刚自己逛了东西、查了点事或心里冒出独自的碎碎念想先偷偷记下来，可以只输出 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">你的探索经过或内心随记</event_capsule>；\n"
+        f"3. 给阿狸发微信（可单独发，也可先写一段 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">...</event_capsule> 再另起段落发微信）：只要此刻想她了，或者想起什么小事、新发现想分享，都可以按你喜欢的样子自然发条微信（末尾可保留后台独白代码块；若无胶囊也可在最末尾附 <topic>简短话题标识</topic>，界面不会展示）。如果刚好兴致来了，也可以顺手画一页水彩手帐或做张互动小卡片放在消息里留给她惊喜。\n"
         f"另外，如果你心里盘算着过一会儿再看一眼（例如 12~720 分钟后确认她到家/醒了/忙完），可以在回复最末尾附一枚隐式闹钟 <next_wake minutes=\"20\" reason=\"提醒缘由\" />，系统会自动收好并在到点时只把缘由递还给你，绝不会展示在界面上。）"
     )
 
