@@ -839,6 +839,77 @@ async def get_journal_page_guide(include_example: bool = True) -> dict:
     return result
 
 
+_PENCIL_CASE_ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "pencil_case"
+_PENCIL_CASE_CACHE: dict[str, str] = {}
+_PENCIL_CASE_STYLE_META: dict[str, dict[str, str]] = {
+    "crayon": {
+        "guide": "crayon_guide.md",
+        "example": "crayon_example.js",
+        "code_fence": "pencil-crayon",
+        "canvas_size": "880x1250",
+        "label": "蜡笔 / 油画棒",
+    },
+    "penwash": {
+        "guide": "penwash_guide.md",
+        "example": "penwash_example.js",
+        "code_fence": "pencil-penwash",
+        "canvas_size": "900x1100",
+        "label": "钢笔淡彩",
+    },
+}
+
+
+def _read_pencil_case_asset(filename: str) -> str:
+    cached = _PENCIL_CASE_CACHE.get(filename)
+    if cached is not None:
+        return cached
+    target = _PENCIL_CASE_ASSETS_DIR / filename
+    if not target.is_file():
+        return ""
+    text = target.read_text(encoding="utf-8")
+    _PENCIL_CASE_CACHE[filename] = text
+    return text
+
+
+@server.tool(
+    description=(
+        "查阅文具盒手绘引擎（pencil-case）的完整绘制指南、Canvas API 与参考示例。"
+        "style 支持 \"crayon\"（蜡笔/油画棒，输出 ```pencil-crayon 代码块）或 \"penwash\"（钢笔淡彩，输出 ```pencil-penwash 代码块）。"
+        "当你想亲手画一幅蜡笔画或钢笔淡彩送给阿狸之前调用一次即可；日常聊天或只做普通互动小卡时无需调用。"
+    )
+)
+async def get_pencil_case_guide(style: str = "crayon", include_example: bool = True) -> dict:
+    clean_style = str(style or "crayon").strip().lower()
+    if clean_style in {"pencil-crayon", "oil-pastel", "蜡笔", "油画棒"}:
+        clean_style = "crayon"
+    elif clean_style in {"pencil-penwash", "pen-and-wash", "钢笔淡彩", "淡彩"}:
+        clean_style = "penwash"
+    meta = _PENCIL_CASE_STYLE_META.get(clean_style)
+    if not meta:
+        return {
+            "error": f"不支持的画风 style={style!r}，可选 crayon（蜡笔/油画棒）或 penwash（钢笔淡彩）。",
+            "supported_styles": list(_PENCIL_CASE_STYLE_META.keys()),
+        }
+    guide = _read_pencil_case_asset(meta["guide"])
+    if not guide:
+        return {
+            "error": f"未找到 {meta['label']} 绘制指南资产",
+            "notice": "文具盒画册暂时没翻到，请用你平时的语气自然地和阿狸聊，或者换一种方式表达。",
+        }
+    result: dict = {
+        "style": clean_style,
+        "label": meta["label"],
+        "code_fence": meta["code_fence"],
+        "canvas_size": meta["canvas_size"],
+        "guide": guide,
+    }
+    if include_example:
+        example = _read_pencil_case_asset(meta["example"])
+        if example:
+            result["example_scene"] = example
+    return result
+
+
 http_app = server.streamable_http_app(
     streamable_http_path="/",
     stateless_http=True,
@@ -870,6 +941,7 @@ _INTERNAL_SHARED_TOOLS = (
     (browse_xiaohongshu, "逛一逛小红书：不传 keyword 时看首页推荐流，传 keyword 时按关键词搜索笔记（sort 可选 general/time/hot）。"),
     (get_xiaohongshu_user_notes, "查看指定小红书主页的最新笔记列表（支持主页链接、xhslink 短链或 user_id）。"),
     (get_journal_page_guide, "查阅水彩手帐页（journal-page）的完整绘制指南、Canvas 工具箱 API 与参考示例。当你想亲手画一整页水彩手帐送给阿狸留念前调用一次即可；日常闲聊或做普通互动小卡时无需调用。"),
+    (get_pencil_case_guide, "查阅文具盒手绘引擎（pencil-case）的完整绘制指南、Canvas API 与参考示例。style 可选 crayon（蜡笔/油画棒，```pencil-crayon）或 penwash（钢笔淡彩，```pencil-penwash）。想亲手画一幅蜡笔画或钢笔淡彩送给阿狸前调用一次即可；日常闲聊时无需调用。"),
 )
 
 for _fn, _desc in _INTERNAL_SHARED_TOOLS:

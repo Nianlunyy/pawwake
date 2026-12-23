@@ -95,7 +95,7 @@ def _strip_cache_control(messages: list):
 # ============================================================
 
 INTERACTIVE_UI_BLOCK_RE = re.compile(
-    r"```(?P<lang>cuplivo-ui|html-preview|journal-page)(?:[ \t]*\r?\n(?P<code>[\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))|[ \t]+(?P<inline_code>[^\r\n]*?)```)",
+    r"```(?P<lang>cuplivo-ui|html-preview|journal-page|pencil-crayon|pencil-penwash)(?:[ \t]*\r?\n(?P<code>[\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))|[ \t]+(?P<inline_code>[^\r\n]*?)```)",
     re.IGNORECASE,
 )
 INTERACTIVE_UI_COMMENT_TITLE_RE = re.compile(r"<!--\s*title\s*:\s*(.+?)\s*-->", re.IGNORECASE)
@@ -117,12 +117,19 @@ def _match_interactive_lang(match) -> str:
 
 
 def extract_interactive_ui_title(code: str, lang: str = "") -> str:
-    """从互动卡片 HTML 或手帐页 JS 源码中提取标题。"""
+    """从互动卡片 HTML 或手帐/文具盒 JS 源码中提取标题。"""
     clean_lang = str(lang or "").strip().lower()
-    default_title = "未命名手帐页" if clean_lang == "journal-page" else "未命名卡片"
+    if clean_lang == "journal-page":
+        default_title = "未命名手帐页"
+    elif clean_lang == "pencil-crayon":
+        default_title = "未命名蜡笔画"
+    elif clean_lang == "pencil-penwash":
+        default_title = "未命名钢笔淡彩"
+    else:
+        default_title = "未命名卡片"
     if not code:
         return default_title
-    if clean_lang == "journal-page":
+    if clean_lang in {"journal-page", "pencil-crayon", "pencil-penwash"}:
         match = (
             INTERACTIVE_UI_JS_TITLE_RE.search(code)
             or INTERACTIVE_UI_JS_BLOCK_TITLE_RE.search(code)
@@ -145,11 +152,15 @@ def _interactive_ui_placeholder(code: str, lang: str = "") -> str:
     title = extract_interactive_ui_title(code, clean_lang)
     if clean_lang == "journal-page":
         return f"[曾绘制手帐页：{title}（源码已折叠）]"
+    if clean_lang == "pencil-crayon":
+        return f"[曾绘制蜡笔画：{title}（源码已折叠）]"
+    if clean_lang == "pencil-penwash":
+        return f"[曾绘制钢笔淡彩：{title}（源码已折叠）]"
     return f"[曾生成互动界面：{title}（源码已折叠）]"
 
 
 def fold_all_interactive_ui_blocks(text: str) -> str:
-    """折叠文本中所有 cuplivo-ui / html-preview / journal-page 代码块。"""
+    """折叠文本中所有 cuplivo-ui / html-preview / journal-page / pencil-crayon / pencil-penwash 代码块。"""
     if not text or not isinstance(text, str):
         return text
     return INTERACTIVE_UI_BLOCK_RE.sub(
