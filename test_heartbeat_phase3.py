@@ -222,6 +222,7 @@ class HeartbeatPhase3Tests(unittest.TestCase):
             self.assertIn("今日深度外出冲浪剩余额度：2/2 次", tail_content)
             self.assertIn("【近来聊过的话题】「买菜」", tail_content)
             self.assertIn("水彩手帐、蜡笔画、钢笔淡彩", tail_content)
+            self.assertIn("正文直接发想对阿狸说的话就好", tail_content)
             self.assertNotIn("别显得烦", tail_content)
             # lutopia 工具结果回传后附加了【语感净味提醒】，第 5 轮满后附加了系统强收尾提示
             self.assertIn(heartbeat_service.TONE_SANITIZER_NOTICE, captured_full[1]["messages"][-1]["content"])
