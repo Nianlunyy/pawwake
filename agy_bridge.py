@@ -43,6 +43,7 @@ PAWWAKE_MCP_TOOLS: tuple[str, ...] = (
     "generate_image",
     "get_journal_page_guide",
     "get_pencil_case_guide",
+    "get_chibi_studio_guide",
 ) + (("read_memory_source",) if shared.READ_MEMORY_SOURCE_ENABLED else ())
 
 _PAWWAKE_DECLARED_TOOLS = [

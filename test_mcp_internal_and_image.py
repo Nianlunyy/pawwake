@@ -123,6 +123,8 @@ class TestMcpInternalAndImageSanitization(unittest.IsolatedAsyncioTestCase):
         self.assertIn("search_web", agy_bridge.PAWWAKE_MCP_TOOLS)
         self.assertIn("generate_image", agy_bridge.PAWWAKE_MCP_TOOLS)
         self.assertIn("get_journal_page_guide", agy_bridge.PAWWAKE_MCP_TOOLS)
+        self.assertIn("get_pencil_case_guide", agy_bridge.PAWWAKE_MCP_TOOLS)
+        self.assertIn("get_chibi_studio_guide", agy_bridge.PAWWAKE_MCP_TOOLS)
         proxy = LocalMcpProxy("https://example.com/mcp-internal", "tok")
         self.assertGreaterEqual(proxy.timeout, 150.0)
 
@@ -138,6 +140,27 @@ class TestMcpInternalAndImageSanitization(unittest.IsolatedAsyncioTestCase):
         res_brief = await mcp_server.get_journal_page_guide(include_example=False)
         self.assertIn("guide", res_brief)
         self.assertNotIn("example_scene", res_brief)
+
+    async def test_get_chibi_studio_guide_and_folding(self):
+        import partition_engine
+
+        res_full = await mcp_server.get_chibi_studio_guide(include_example=True)
+        self.assertEqual(res_full["code_fence"], "chibi-studio")
+        self.assertEqual(res_full["format"], "json")
+        self.assertIn("小狐狸1", res_full["guide"])
+        self.assertIn("阿狸", res_full["guide"])
+        self.assertIn("example_scene", res_full)
+        self.assertIn("characters", res_full["example_scene"])
+
+        res_brief = await mcp_server.get_chibi_studio_guide(include_example=False)
+        self.assertIn("guide", res_brief)
+        self.assertNotIn("example_scene", res_brief)
+
+        folded = partition_engine.fold_all_interactive_ui_blocks(
+            '给你画一张：\n```chibi-studio\n{"title": "晚安贴贴", "characters": []}\n```\n喜欢吗？'
+        )
+        self.assertIn("[曾绘制小动物拍立得：晚安贴贴（源码已折叠）]", folded)
+        self.assertNotIn('"characters"', folded)
 
 
 if __name__ == "__main__":

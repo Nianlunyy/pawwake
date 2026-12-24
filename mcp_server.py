@@ -910,6 +910,48 @@ async def get_pencil_case_guide(style: str = "crayon", include_example: bool = T
     return result
 
 
+_CHIBI_STUDIO_ASSETS_DIR = Path(__file__).resolve().parent / "assets" / "chibi_studio"
+_CHIBI_STUDIO_CACHE: dict[str, str] = {}
+
+
+def _read_chibi_studio_asset(filename: str) -> str:
+    cached = _CHIBI_STUDIO_CACHE.get(filename)
+    if cached is not None:
+        return cached
+    target = _CHIBI_STUDIO_ASSETS_DIR / filename
+    if not target.is_file():
+        return ""
+    text = target.read_text(encoding="utf-8")
+    _CHIBI_STUDIO_CACHE[filename] = text
+    return text
+
+
+@server.tool(
+    description=(
+        "查阅若若的小动物画室（chibi-studio）的完整绘制指南、32 套内置物种模板清单、20 套若若色卡与双人互动示例。"
+        "当你想把和阿狸相处的某个瞬间画成两只毛茸茸的 Q 版小动物拍立得（输出 ```chibi-studio JSON 代码块）之前调用一次即可；"
+        "日常聊天或只做普通互动小卡时无需调用。"
+    )
+)
+async def get_chibi_studio_guide(include_example: bool = True) -> dict:
+    guide = _read_chibi_studio_asset("guide.md")
+    if not guide:
+        return {
+            "error": "未找到小动物画室绘制指南资产",
+            "notice": "小动物画室的画册暂时没翻到，请用你平时的语气自然地和阿狸聊，或者换一种方式表达。",
+        }
+    result: dict = {
+        "code_fence": "chibi-studio",
+        "format": "json",
+        "guide": guide,
+    }
+    if include_example:
+        example = _read_chibi_studio_asset("example_scene.json")
+        if example:
+            result["example_scene"] = example
+    return result
+
+
 http_app = server.streamable_http_app(
     streamable_http_path="/",
     stateless_http=True,
@@ -942,6 +984,7 @@ _INTERNAL_SHARED_TOOLS = (
     (get_xiaohongshu_user_notes, "查看指定小红书主页的最新笔记列表（支持主页链接、xhslink 短链或 user_id）。"),
     (get_journal_page_guide, "查阅水彩手帐页（journal-page）的完整绘制指南、Canvas 工具箱 API 与参考示例。当你想亲手画一整页水彩手帐送给阿狸留念前调用一次即可；日常闲聊或做普通互动小卡时无需调用。"),
     (get_pencil_case_guide, "查阅文具盒手绘引擎（pencil-case）的完整绘制指南、Canvas API 与参考示例。style 可选 crayon（蜡笔/油画棒，```pencil-crayon）或 penwash（钢笔淡彩，```pencil-penwash）。想亲手画一幅蜡笔画或钢笔淡彩送给阿狸前调用一次即可；日常闲聊时无需调用。"),
+    (get_chibi_studio_guide, "查阅若若的小动物画室（chibi-studio）的完整绘制指南、内置物种模板清单、色卡与双人互动示例。想把和阿狸相处的瞬间画成 Q 版小动物拍立得（```chibi-studio）前调用一次即可；日常闲聊时无需调用。"),
 )
 
 for _fn, _desc in _INTERNAL_SHARED_TOOLS:

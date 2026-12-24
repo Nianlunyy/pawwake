@@ -95,12 +95,13 @@ def _strip_cache_control(messages: list):
 # ============================================================
 
 INTERACTIVE_UI_BLOCK_RE = re.compile(
-    r"```(?P<lang>cuplivo-ui|html-preview|journal-page|pencil-crayon|pencil-penwash)(?:[ \t]*\r?\n(?P<code>[\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))|[ \t]+(?P<inline_code>[^\r\n]*?)```)",
+    r"```(?P<lang>cuplivo-ui|html-preview|journal-page|pencil-crayon|pencil-penwash|chibi-studio)(?:[ \t]*\r?\n(?P<code>[\s\S]*?)(?:\r?\n)?[ \t]*```(?=[ \t]*(?:\r?\n|$))|[ \t]+(?P<inline_code>[^\r\n]*?)```)",
     re.IGNORECASE,
 )
 INTERACTIVE_UI_COMMENT_TITLE_RE = re.compile(r"<!--\s*title\s*:\s*(.+?)\s*-->", re.IGNORECASE)
 INTERACTIVE_UI_JS_TITLE_RE = re.compile(r"(?:^|\r?\n)[ \t]*//[ \t]*title[ \t]*:[ \t]*([^\r\n]+)", re.IGNORECASE)
 INTERACTIVE_UI_JS_BLOCK_TITLE_RE = re.compile(r"/\*\s*title\s*:\s*(.+?)\s*\*/", re.IGNORECASE)
+INTERACTIVE_UI_JSON_TITLE_RE = re.compile(r'"title"\s*:\s*"([^"\r\n]{1,80})"')
 INTERACTIVE_UI_TAG_TITLE_RE = re.compile(r"<title[^>]*>([^<]{1,80})</title>", re.IGNORECASE)
 UI_STATE_SUFFIX_RE = re.compile(r"\n*\[ui-state\s+#\d+(?::\s*[\s\S]*?)?\]\s*$")
 MESSAGE_QUOTE_PREFIX_RE = re.compile(
@@ -125,11 +126,19 @@ def extract_interactive_ui_title(code: str, lang: str = "") -> str:
         default_title = "未命名蜡笔画"
     elif clean_lang == "pencil-penwash":
         default_title = "未命名钢笔淡彩"
+    elif clean_lang == "chibi-studio":
+        default_title = "未命名小动物拍立得"
     else:
         default_title = "未命名卡片"
     if not code:
         return default_title
-    if clean_lang in {"journal-page", "pencil-crayon", "pencil-penwash"}:
+    if clean_lang == "chibi-studio":
+        match = (
+            INTERACTIVE_UI_JSON_TITLE_RE.search(code)
+            or INTERACTIVE_UI_JS_TITLE_RE.search(code)
+            or INTERACTIVE_UI_COMMENT_TITLE_RE.search(code)
+        )
+    elif clean_lang in {"journal-page", "pencil-crayon", "pencil-penwash"}:
         match = (
             INTERACTIVE_UI_JS_TITLE_RE.search(code)
             or INTERACTIVE_UI_JS_BLOCK_TITLE_RE.search(code)
@@ -156,11 +165,13 @@ def _interactive_ui_placeholder(code: str, lang: str = "") -> str:
         return f"[曾绘制蜡笔画：{title}（源码已折叠）]"
     if clean_lang == "pencil-penwash":
         return f"[曾绘制钢笔淡彩：{title}（源码已折叠）]"
+    if clean_lang == "chibi-studio":
+        return f"[曾绘制小动物拍立得：{title}（源码已折叠）]"
     return f"[曾生成互动界面：{title}（源码已折叠）]"
 
 
 def fold_all_interactive_ui_blocks(text: str) -> str:
-    """折叠文本中所有 cuplivo-ui / html-preview / journal-page / pencil-crayon / pencil-penwash 代码块。"""
+    """折叠文本中所有 cuplivo-ui / html-preview / journal-page / pencil-crayon / pencil-penwash / chibi-studio 代码块。"""
     if not text or not isinstance(text, str):
         return text
     return INTERACTIVE_UI_BLOCK_RE.sub(

@@ -1,0 +1,74 @@
+{
+  "title": "晚安贴贴 · 小狐狸与小狼",
+  "background": "#f9f4ef",
+  "backdrop": {
+    "style": "星星",
+    "palette": "马卡龙2樱花蓝",
+    "seed": 5
+  },
+  "pastel": true,
+  "sticker": {
+    "width": 2.4,
+    "color": "#ffffff",
+    "edge": "#e5d7ea"
+  },
+  "characters": [
+    {
+      "id": "ali-fox",
+      "template": "小狐狸1",
+      "x": 0,
+      "y": 4,
+      "scale": 0.96,
+      "sit": true,
+      "view": { "yaw": 24, "pitch": 6 },
+      "bodyView": { "yaw": 12, "pitch": 0 },
+      "colors": {
+        "头": "#eba982",
+        "耳朵": "#d8875a",
+        "尾巴": "#eba982",
+        "身体": "#f7e9dc",
+        "脸区": "#fff4eb",
+        "腮红": "#f4a5b1"
+      }
+    },
+    {
+      "id": "companion-wolf",
+      "template": "小狼",
+      "x": 96,
+      "y": -2,
+      "scale": 1.04,
+      "sit": true,
+      "view": { "yaw": -24, "pitch": -5 },
+      "bodyView": { "yaw": -14, "pitch": 0 },
+      "colors": {
+        "头": "#8f98ab",
+        "耳朵": "#778196",
+        "尾巴": "#8f98ab",
+        "身体": "#bcc4d2",
+        "腮红": "#e6a7b4"
+      }
+    }
+  ],
+  "props": [
+    {
+      "name": "中间小心心",
+      "type": "doodle",
+      "kind": "heart",
+      "cx": 96,
+      "cy": 16,
+      "size": 10,
+      "fill": "#f28ea0",
+      "rot": -10
+    },
+    {
+      "name": "小星光",
+      "type": "sparkle",
+      "cx": 110,
+      "cy": 6,
+      "size": 7,
+      "fill": "#f5c87a",
+      "waist": 0.14
+    }
+  ],
+  "caption": "今晚的星星，分你一半"
+}
