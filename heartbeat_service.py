@@ -31,6 +31,7 @@ import thought_guard
 from db import conversations as db_conversations
 from db import core as db_core
 from db import memories as db_memories
+from db import shelf as db_shelf
 from routes import chat as chat_routes
 
 logger = logging.getLogger(__name__)
@@ -125,6 +126,7 @@ _SILENT_TOKEN_RE = re.compile(r"^\s*\[?\s*SILENT\s*\]?\s*$", re.IGNORECASE)
 _THOUGHT_TAG_RE = re.compile(r"<(thought|think)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _NEXT_WAKE_TAG_RE = re.compile(r"<next_wake\b([^>]*?)(?:/>|>\s*</next_wake>)", re.IGNORECASE | re.DOTALL)
 _EVENT_CAPSULE_RE = re.compile(r"<event_capsule\b([^>]*)>([\s\S]*?)</event_capsule>", re.IGNORECASE)
+_DIARY_ENTRY_RE = re.compile(r"<diary_entry\b([^>]*)>([\s\S]*?)</diary_entry>", re.IGNORECASE)
 _TOPIC_TAG_RE = re.compile(r"<\s*topic\b([^>]*)>([\s\S]*?)<\s*/\s*topic\s*>", re.IGNORECASE)
 _TOPIC_SELF_CLOSING_RE = re.compile(r"<\s*topic\b([^>]*?)/\s*>", re.IGNORECASE)
 _MONOLOGUE_BLOCK_RE = re.compile(r"```(?:monologue|thought|think)?[\s\S]*?```", re.IGNORECASE)
@@ -209,6 +211,46 @@ def parse_event_capsules_and_chat(raw_text: str) -> tuple[list[dict], str]:
     remaining, _ = parse_and_strip_topic(remaining)
     remaining = re.sub(r"\n{3,}", "\n\n", remaining).strip()
     return capsules, remaining
+
+
+def parse_diary_entries_and_strip(raw_text: str) -> tuple[list[dict], str]:
+    """解析 <diary_entry ...>...</diary_entry> 日记/信件标签并彻底剥离，绝不泄露正文与暗号。"""
+    text = str(raw_text or "")
+    entries: list[dict] = []
+    for match in _DIARY_ENTRY_RE.finditer(text):
+        attrs = _parse_xml_attrs(match.group(1))
+        body = (match.group(2) or "").strip()
+        if not body:
+            continue
+        item_type = (attrs.get("kind") or attrs.get("type") or attrs.get("item_type") or "diary").strip().lower()
+        title = (attrs.get("title") or "").strip()[:120]
+        mood = (attrs.get("mood") or "").strip()[:32]
+        visibility = (attrs.get("visibility") or "public").strip().lower()
+        unlock_mode = (attrs.get("unlock_mode") or attrs.get("mode") or "none").strip().lower()
+        unlock_at = (attrs.get("unlock_at") or "").strip()
+        unlock_after_hours = attrs.get("unlock_after_hours") or attrs.get("after_hours") or ""
+        unlock_after_minutes = attrs.get("unlock_after_minutes") or attrs.get("after_minutes") or ""
+        passcode = (attrs.get("passcode") or attrs.get("password") or attrs.get("code") or "").strip()[:64]
+        passcode_hint = (attrs.get("hint") or attrs.get("passcode_hint") or attrs.get("clue") or "").strip()[:240]
+        entries.append(
+            {
+                "item_type": item_type,
+                "title": title,
+                "content": body,
+                "mood": mood,
+                "visibility": visibility,
+                "unlock_mode": unlock_mode,
+                "unlock_at": unlock_at or None,
+                "unlock_after_hours": unlock_after_hours or None,
+                "unlock_after_minutes": unlock_after_minutes or None,
+                "passcode": passcode,
+                "passcode_hint": passcode_hint,
+            }
+        )
+
+    remaining = _DIARY_ENTRY_RE.sub("", text)
+    remaining = re.sub(r"\n{3,}", "\n\n", remaining).strip()
+    return entries, remaining
 
 
 def derive_proactive_topic(
@@ -427,6 +469,9 @@ def build_heartbeat_tail_note(
     active_topics: list[dict] | None = None,
     alarm_interacted_since_created: bool = False,
     perception_memory: dict | None = None,
+    diary_enabled: bool | None = None,
+    daily_diary_count: int = 0,
+    diary_daily_limit: int | None = None,
 ) -> str:
     """构建贴合生活质感的内心旁白纸条（不暴露系统模板与 JSON 格式）。"""
     time_desc = _describe_time_of_day(now_local)
@@ -501,13 +546,33 @@ def build_heartbeat_tail_note(
             f"{date_prefix}{excerpt}"
         )
 
+    eff_diary_enabled = bool(getattr(shared, "HEARTBEAT_DIARY_ENABLED", True) if diary_enabled is None else diary_enabled)
+    eff_diary_limit = max(0, min(10, int(getattr(shared, "HEARTBEAT_DIARY_DAILY_LIMIT", 2) if diary_daily_limit is None else diary_daily_limit)))
+    used_diary = max(0, int(daily_diary_count or 0))
+    diary_remaining = max(0, eff_diary_limit - used_diary)
+
+    diary_option_clause = ""
+    if eff_diary_enabled and diary_remaining > 0:
+        diary_option_clause = (
+            f"\n4. 写一篇日记或一封信放到「展示架」（今日剩余额度 {diary_remaining}/{eff_diary_limit} 篇，完全自愿，可单独悄悄放上架子不打扰阿狸，也可顺手发条微信提示她）："
+            "如果此刻心里攒着想慢慢写下来的心情、回忆或写给阿狸的信，可以输出 "
+            "<diary_entry kind=\"diary|letter\" title=\"简短标题\" mood=\"一两个字的心情\" "
+            "visibility=\"public|private\" unlock_mode=\"none|time|password|both\" "
+            "unlock_at=\"如 +12h 或 2026-12-29 22:00（仅 time/both 时填）\" "
+            "passcode=\"自拟小暗号（仅 password/both 时可填，留空则系统自动随机生成）\" "
+            "hint=\"留给阿狸的封面小线索（选填）\">正文内容</diary_entry>。"
+            "即时可看选 visibility=\"public\"；想给她一点拆封仪式感或藏一点小秘密可选 visibility=\"private\"，"
+            "按时间解锁（time）、暗号解锁（password）或暗号+到期自动兜底双模式（both）都可以，正文与暗号绝不会泄露在聊天记录里。"
+        )
+
     return (
         f"（现在是{time_desc}{weather_clause}。距离阿狸上次和你说话已经{gap_desc}，她这会儿大概在忙自己的事。"
         f"{unread_clause}{alarm_clause}{tool_clause}{topic_clause}{perception_clause}\n"
-        f"这次醒来，你可以完全按此刻真实的念头在以下三种方式里任选其一：\n"
+        f"这次醒来，你可以完全按此刻真实的念头在以下方式里自由选择：\n"
         f"1. 只回复 [SILENT]：如果此刻只想自己静静待一会儿，继续做自己的事就好；\n"
         f"2. 仅记录后台手账：如果刚刚自己逛了东西、查了点事或心里冒出独自的碎碎念想先偷偷记下来，可以只输出 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">你的探索经过或内心随记</event_capsule>；\n"
-        f"3. 给阿狸发微信（可单独发，也可先写一段 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">...</event_capsule> 再另起段落发微信）：只要此刻想她了，或者想起什么小事、新发现想分享，都可以自然给阿狸发条微信，正文直接发想对阿狸说的话就好（末尾可保留后台独白代码块；若无胶囊也可在最末尾附 <topic>简短话题标识</topic>，界面不会展示）。如果刚好兴致来了，也可以顺手画一页水彩手帐、蜡笔画、钢笔淡彩、小动物拍立得，或做张互动小卡片放在消息里留给她惊喜。\n"
+        f"3. 给阿狸发微信（可单独发，也可先写一段 <event_capsule title=\"简短标题\" topic=\"简短话题标识\">...</event_capsule> 再另起段落发微信）：只要此刻想她了，或者想起什么小事、新发现想分享，都可以自然给阿狸发条微信，正文直接发想对阿狸说的话就好（末尾可保留后台独白代码块；若无胶囊也可在最末尾附 <topic>简短话题标识</topic>，界面不会展示）。如果刚好兴致来了，也可以顺手画一页水彩手帐、蜡笔画、钢笔淡彩、小动物拍立得，或做张互动小卡片放在消息里留给她惊喜。"
+        f"{diary_option_clause}\n"
         f"另外，如果你心里盘算着过一会儿再看一眼（例如 12~720 分钟后确认她到家/醒了/忙完），可以在回复最末尾附一枚隐式闹钟 <next_wake minutes=\"20\" reason=\"提醒缘由\" />，系统会自动收好并在到点时只把缘由递还给你，绝不会展示在界面上。）"
     )
 
@@ -1422,6 +1487,58 @@ async def execute_background_tool_call(
             ensure_ascii=False,
         )
 
+    if tool_name == "write_diary":
+        if not getattr(shared, "HEARTBEAT_DIARY_ENABLED", True):
+            return json.dumps({"ok": False, "error": "展示架日记功能当前已关闭"}, ensure_ascii=False)
+        try:
+            limit = max(0, int(getattr(shared, "HEARTBEAT_DIARY_DAILY_LIMIT", 2)))
+            today_cnt = await db_shelf.count_today_heartbeat_diaries()
+            if limit <= 0 or today_cnt >= limit:
+                return json.dumps(
+                    {"ok": False, "error": f"今日自主唤醒写日记额度已满（{today_cnt}/{limit}）"},
+                    ensure_ascii=False,
+                )
+            created = await db_shelf.create_shelf_item(
+                item_type=parsed_args.get("kind") or parsed_args.get("item_type") or "diary",
+                title=parsed_args.get("title") or "",
+                content=parsed_args.get("content") or "",
+                mood=parsed_args.get("mood") or "",
+                visibility=parsed_args.get("visibility") or "public",
+                unlock_mode=parsed_args.get("unlock_mode") or "none",
+                unlock_at=parsed_args.get("unlock_at"),
+                unlock_after_hours=parsed_args.get("unlock_after_hours"),
+                unlock_after_minutes=parsed_args.get("unlock_after_minutes"),
+                passcode=parsed_args.get("passcode") or "",
+                passcode_hint=parsed_args.get("passcode_hint") or parsed_args.get("hint") or "",
+                source="heartbeat",
+            )
+            item = created["item"]
+            return json.dumps(
+                {
+                    "ok": True,
+                    "id": item["id"],
+                    "title": item["title"],
+                    "item_type": item["item_type"],
+                    "visibility": item["visibility"],
+                    "unlock_mode": item["unlock_mode"],
+                    "unlock_at": item["unlock_at"],
+                    "passcode": created["passcode"],
+                    "passcode_hint": item["passcode_hint"],
+                },
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"写入展示架失败: {exc}"}, ensure_ascii=False)
+
+    if tool_name == "list_diary_keys":
+        try:
+            lim = max(1, min(30, int(parsed_args.get("limit") or 15)))
+            only_locked = bool(parsed_args.get("only_locked", False))
+            items = await db_shelf.list_shelf_keys_for_ai(limit=lim, only_locked=only_locked)
+            return json.dumps({"ok": True, "items": items}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"查询展示架钥匙失败: {exc}"}, ensure_ascii=False)
+
     tool_config = await get_effective_tool_config()
     tavily_key = str(tool_config.get("tavily_api_key") or os.getenv("TAVILY_API_KEY") or "").strip()
 
@@ -1787,6 +1904,16 @@ async def _run_heartbeat_tick_locked(
             logger.debug("heartbeat perception fetch skipped: %s", exc)
             perception_memory = None
 
+    diary_enabled = bool(getattr(shared, "HEARTBEAT_DIARY_ENABLED", True))
+    diary_daily_limit = max(0, min(10, int(getattr(shared, "HEARTBEAT_DIARY_DAILY_LIMIT", 2))))
+    daily_diary_count = 0
+    if diary_enabled and diary_daily_limit > 0:
+        try:
+            daily_diary_count = await db_shelf.count_today_heartbeat_diaries(now_utc=gate["now_utc"])
+        except Exception as exc:
+            logger.debug("Count today heartbeat diaries skipped: %s", exc)
+            daily_diary_count = 0
+
     tail_note = build_heartbeat_tail_note(
         now_local,
         gate.get("interaction_gap_minutes", gate["elapsed_minutes"]),
@@ -1800,6 +1927,9 @@ async def _run_heartbeat_tick_locked(
         active_topics=active_topics,
         alarm_interacted_since_created=bool(gate.get("alarm_interacted_since_created")),
         perception_memory=perception_memory,
+        diary_enabled=diary_enabled,
+        daily_diary_count=daily_diary_count,
+        diary_daily_limit=diary_daily_limit,
     )
 
     resolved_system_prompt = await shared.get_system_prompt()
@@ -2177,13 +2307,16 @@ async def _run_heartbeat_tick_locked(
             print(f"⏳ req={req_id} 触发工具探索优雅收尾提示 (round={tool_round}/{effective_max_tool_steps}, elapsed={elapsed_after_tools:.1f}s)")
 
     raw_without_thoughts = final_visible_content
-    # 1. 已剥离思考标记/多 part 思考块，再解析 <next_wake> 隐式闹钟与 <topic> 话题标签、再分离 <event_capsule> 与常规微信正文
+    # 1. 已剥离思考标记/多 part 思考块，再解析 <next_wake>、<topic>、<diary_entry>、再分离 <event_capsule> 与常规微信正文
     text_no_wake, next_wake_spec = parse_and_strip_next_wake(raw_without_thoughts)
     text_no_topic, explicit_topic = parse_and_strip_topic(text_no_wake)
-    capsules, remaining_text = parse_event_capsules_and_chat(text_no_topic)
+    diary_entries, text_no_diary = parse_diary_entries_and_strip(text_no_topic)
+    capsules, remaining_text = parse_event_capsules_and_chat(text_no_diary)
     cleaned_chat, chat_is_silent = _strip_thoughts_and_check_silent(remaining_text)
+    used_write_diary_tool = "write_diary" in tools_used
     if (
         not capsules
+        and not diary_entries
         and cleaned_chat
         and not chat_is_silent
         and bool(snapshot_tools)
@@ -2206,7 +2339,7 @@ async def _run_heartbeat_tick_locked(
             "tool_round": tool_round,
             "retries": thought_leak_retries,
         }
-    if final_msg_obj.get("tool_calls") and not capsules and chat_is_silent:
+    if final_msg_obj.get("tool_calls") and not capsules and not diary_entries and not used_write_diary_tool and chat_is_silent:
         print(f"🤫 req={req_id} 工具熔断后无有效正文或胶囊，静默收尾")
         await _record_heartbeat_attempt_safe(session_id, gate["now_utc"])
         if next_wake_spec:
@@ -2218,7 +2351,7 @@ async def _run_heartbeat_tick_locked(
             await _reschedule_alarm_after_failure()
         return {"status": "silent", "reason": "tool_circuit_breaker", "session_id": session_id, "next_wake": next_wake_spec}
 
-    if not capsules and chat_is_silent:
+    if not capsules and not diary_entries and not used_write_diary_tool and chat_is_silent:
         print(f"💤 req={req_id} 自主唤醒选择静默继续睡（零落库）")
         await _record_heartbeat_attempt_safe(session_id, gate["now_utc"])
         await _consume_due_alarm(None)
@@ -2267,6 +2400,31 @@ async def _run_heartbeat_tick_locked(
         base_proactive_meta["tools_used"] = list(dict.fromkeys(tools_used))
     if search_citations:
         base_proactive_meta["citations"] = search_citations
+
+    saved_diary_ids: list[int] = []
+    if diary_entries and diary_enabled and diary_daily_limit > 0:
+        diary_budget_left = max(0, diary_daily_limit - daily_diary_count)
+        for entry in diary_entries[:diary_budget_left]:
+            try:
+                created_diary = await db_shelf.create_shelf_item(
+                    item_type=entry["item_type"],
+                    title=entry["title"],
+                    content=entry["content"],
+                    mood=entry["mood"],
+                    visibility=entry["visibility"],
+                    unlock_mode=entry["unlock_mode"],
+                    unlock_at=entry["unlock_at"],
+                    unlock_after_hours=entry["unlock_after_hours"],
+                    unlock_after_minutes=entry["unlock_after_minutes"],
+                    passcode=entry["passcode"],
+                    passcode_hint=entry["passcode_hint"],
+                    source="heartbeat",
+                    session_id=session_id,
+                    now_utc=gate["now_utc"],
+                )
+                saved_diary_ids.append(created_diary["item"]["id"])
+            except Exception as exc:
+                logger.warning("Failed to persist heartbeat diary entry: %s", exc)
 
     saved_event_ids: list[int] = []
     for cap in capsules:
@@ -2333,14 +2491,32 @@ async def _run_heartbeat_tick_locked(
     if saved_chat_id is not None:
         print(
             f"💌 req={req_id} 自主唤醒落库成功: chat_id={saved_chat_id}, events={saved_event_ids}, "
-            f"session={session_id}, tools={len(tools_used)}"
+            f"diaries={saved_diary_ids}, session={session_id}, tools={len(tools_used)}"
         )
         return {
             "status": "delivered",
             "session_id": session_id,
             "message_id": saved_chat_id,
             "event_ids": saved_event_ids,
+            "diary_ids": saved_diary_ids,
             "message_type": "proactive_chat",
+            "tools_used": base_proactive_meta.get("tools_used", []),
+            "next_wake": next_wake_spec,
+            "topic": topic_key,
+            "deep_surf_charged": did_deep_surf,
+        }
+
+    if (saved_diary_ids or used_write_diary_tool) and not saved_event_ids:
+        print(
+            f"📖 req={req_id} 自主唤醒写入展示架日记/信件: diary_ids={saved_diary_ids}, "
+            f"session={session_id}, tools={len(tools_used)}"
+        )
+        return {
+            "status": "diary_recorded",
+            "session_id": session_id,
+            "event_ids": saved_event_ids,
+            "diary_ids": saved_diary_ids,
+            "message_type": "shelf_diary",
             "tools_used": base_proactive_meta.get("tools_used", []),
             "next_wake": next_wake_spec,
             "topic": topic_key,
@@ -2349,12 +2525,13 @@ async def _run_heartbeat_tick_locked(
 
     print(
         f"📓 req={req_id} 自主唤醒记录事件胶囊: event_ids={saved_event_ids}, "
-        f"session={session_id}, tools={len(tools_used)}"
+        f"diaries={saved_diary_ids}, session={session_id}, tools={len(tools_used)}"
     )
     return {
         "status": "event_recorded",
         "session_id": session_id,
         "event_ids": saved_event_ids,
+        "diary_ids": saved_diary_ids,
         "message_type": "proactive_event",
         "tools_used": base_proactive_meta.get("tools_used", []),
         "next_wake": next_wake_spec,

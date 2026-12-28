@@ -672,6 +672,47 @@ async def init_tables():
             ON mcp_deliveries (content_hash, created_at DESC);
         """)
 
+        # 展示架统一表（一期：日记与信件 + 私密解锁；预留 media_url/render_kind/payload_json 供后期图/画/互动扩展）
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS shelf_items (
+                id              SERIAL PRIMARY KEY,
+                item_type       TEXT NOT NULL DEFAULT 'diary',
+                source          TEXT NOT NULL DEFAULT 'heartbeat',
+                session_id      TEXT NOT NULL DEFAULT '',
+                title           TEXT NOT NULL,
+                content         TEXT NOT NULL DEFAULT '',
+                mood            TEXT NOT NULL DEFAULT '',
+                visibility      TEXT NOT NULL DEFAULT 'public',
+                unlock_mode     TEXT NOT NULL DEFAULT 'none',
+                unlock_at       TIMESTAMPTZ DEFAULT NULL,
+                passcode_plain  TEXT NOT NULL DEFAULT '',
+                passcode_hint   TEXT NOT NULL DEFAULT '',
+                is_unlocked     BOOLEAN NOT NULL DEFAULT TRUE,
+                unlocked_at     TIMESTAMPTZ DEFAULT NULL,
+                unlock_method   TEXT NOT NULL DEFAULT '',
+                is_read         BOOLEAN NOT NULL DEFAULT FALSE,
+                is_pinned       BOOLEAN NOT NULL DEFAULT FALSE,
+                media_url       TEXT NOT NULL DEFAULT '',
+                render_kind     TEXT NOT NULL DEFAULT '',
+                payload_json    JSONB DEFAULT NULL,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_shelf_items_created
+            ON shelf_items (is_pinned DESC, created_at DESC, id DESC);
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_shelf_items_type_vis
+            ON shelf_items (item_type, visibility, is_unlocked, created_at DESC);
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_shelf_items_unlock_due
+            ON shelf_items (unlock_at)
+            WHERE is_unlocked = FALSE AND unlock_at IS NOT NULL;
+        """)
+
         # 尝试启用pgvector扩展（向量搜索）
         try:
             await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")

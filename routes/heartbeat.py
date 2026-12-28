@@ -9,6 +9,7 @@ import heartbeat_service
 import shared
 from db import conversations as db_conversations
 from db import deliveries as db_deliveries
+from db import shelf as db_shelf
 from routes import chat as chat_routes
 
 router = APIRouter()
@@ -102,6 +103,11 @@ async def api_proactive_messages(
             unread_deliveries_count = await db_deliveries.count_unread_deliveries()
         except Exception:
             unread_deliveries_count = 0
+        unread_shelf_count = 0
+        try:
+            unread_shelf_count = await db_shelf.count_unread_shelf_items()
+        except Exception:
+            unread_shelf_count = 0
         if not target_sid:
             return {
                 "status": "ok",
@@ -109,6 +115,7 @@ async def api_proactive_messages(
                 "messages": [],
                 "latest_id": after_id,
                 "unread_deliveries_count": unread_deliveries_count,
+                "unread_shelf_count": unread_shelf_count,
             }
         extra_kwargs = {"recover_since_ms": recover_since_ms} if recover_since_ms and recover_since_ms > 0 else {}
         msgs = await db_conversations.get_proactive_messages_since(
@@ -124,6 +131,7 @@ async def api_proactive_messages(
             "messages": msgs,
             "latest_id": latest_id,
             "unread_deliveries_count": unread_deliveries_count,
+            "unread_shelf_count": unread_shelf_count,
         }
     except Exception:
         return shared._api_failure("拉取增量唤醒消息失败", messages=[])
@@ -236,6 +244,8 @@ async def api_heartbeat_status():
             "daily_surf_count": daily_surf_count,
             "surf_daily_limit": surf_daily_limit,
             "surf_max_steps": surf_max_steps,
+            "diary_enabled": bool(getattr(shared, "HEARTBEAT_DIARY_ENABLED", True)),
+            "diary_daily_limit": int(getattr(shared, "HEARTBEAT_DIARY_DAILY_LIMIT", 2)),
             "max_thinking_level": getattr(shared, "HEARTBEAT_MAX_THINKING_LEVEL", ""),
             "surf_quota_remaining": surf_quota_remaining,
             "cooling_topics": cooling_topics,
