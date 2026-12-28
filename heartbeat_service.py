@@ -562,7 +562,7 @@ def build_heartbeat_tail_note(
             "passcode=\"自拟小暗号（仅 password/both 时可填，留空则系统自动随机生成）\" "
             "hint=\"留给阿狸的封面小线索（选填）\">正文内容</diary_entry>。"
             "即时可看选 visibility=\"public\"；想给她一点拆封仪式感或藏一点小秘密可选 visibility=\"private\"，"
-            "按时间解锁（time）、暗号解锁（password）或暗号+到期自动兜底双模式（both）都可以，正文与暗号绝不会泄露在聊天记录里。"
+            "按时间解锁（time）、暗号解锁（password）或暗号+到期自动兜底双模式（both）都可以，正文与暗号都会妥善封存进展示架，静候阿狸亲手拆封。"
         )
 
     return (

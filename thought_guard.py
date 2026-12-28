@@ -97,6 +97,16 @@ _THIRD_PERSON_USER_RE = re.compile(
 )
 
 
+_MIDSTREAM_TOOL_PANIC_RE = re.compile(
+    r"(?:"
+    r"\b(?:wait|oh)\b[^.!?\n]{0,40}\b(?:i\s+should\s+(?:actually\s+)?call|i\s+need\s+to\s+call|i\s+started\s+outputting\s+text\s+before\s+calling|i\s+didn't\s+call\s+the\s+tool)\b|"
+    r"\b(?:let\s+me\s+(?:stop\s+and\s+invoke|restart\s+the\s+generation|erase\s+that\s+mental\s+slip)|correction\s*:\s*i\s+already\s+emitted\s+text)\b|"
+    r"\b(?:tool\s+calls?\s+must\s+be\s+emitted\s+before\s+text|can't\s+call\s+a\s+tool\s+mid-stream|invoke\s+\w+\s+instead\s+of\s+printing\s+its\s+name)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def is_thinking_part(obj: Any) -> bool:
     """Return True if a delta / message / content-part dict is marked as thought."""
     if not isinstance(obj, dict):
@@ -299,14 +309,24 @@ def is_leaked_tool_reasoning_draft(
             return False
 
     cjk_count, latin_words, cjk_ratio = _prose_language_stats(text)
+    prose = strip_code_and_structured_blocks(text)
+    tool_names = extract_tool_names(declared_tools)
+
+    # Mid-stream English tool-call collapse / meta-correction panic wrapped in Chinese prose
+    # (e.g. "*(Wait, I should actually call the tool write_diary! ... Correction: I already emitted text ...)*")
+    if latin_words >= 18 and _MIDSTREAM_TOOL_PANIC_RE.search(prose):
+        panic_hits = len(_MIDSTREAM_TOOL_PANIC_RE.findall(prose))
+        mentions_tool = bool(
+            tool_names and any(re.search(rf"\b{re.escape(t)}\b", text, re.IGNORECASE) for t in tool_names)
+        )
+        if panic_hits >= 2 or (panic_hits >= 1 and (mentions_tool or _GENERIC_TOOL_INTENT_RE.search(text))):
+            return True
 
     # Must have substantial English prose and very low CJK char ratio (eliminates all
     # normal Chinese, Chinese-English mixed replies, and code-only / cuplivo-ui replies)
     if latin_words < 12 or cjk_ratio > 0.12:
         return False
 
-    prose = strip_code_and_structured_blocks(text)
-    tool_names = extract_tool_names(declared_tools)
     user_is_english = (not is_heartbeat) and text_is_primarily_english(user_message)
 
     # --- Signal A: Explicit unexecuted intent to call a tool ---

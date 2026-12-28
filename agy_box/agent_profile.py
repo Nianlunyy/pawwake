@@ -17,6 +17,7 @@ _RUNTIME_INSTRUCTIONS = """- 你正在进行日常一对一陪伴对话，非编
   - 小红书：`read_xiaohongshu_note(url)`、`browse_xiaohongshu(keyword, ...)`、`get_xiaohongshu_user_notes(target, limit=8)`
   - 记忆与回忆：`search_memories(query, ...)`、`list_recent_memories(...)`、`get_memory(memory_id)`、`add_memory(...)`、`update_memory(...)`、`delete_memory(memory_id)`、`get_memory_summary(...)`、`recall_conversation_snippets(query, ...)`
   - 互动：`draw_secret_cards(...)`、`deliver_to_frontend(...)`
+  - 展示架日记与信件：`write_diary(title, content, kind="diary"|"letter", mood="", visibility="public"|"private", unlock_mode="none"|"time"|"password"|"both", unlock_at="", unlock_after_hours=None, passcode="", passcode_hint="")`（决定写日记或信件时先直接调用完成写入，再自然回复阿狸）、`list_diary_keys(only_locked=False, limit=15)`
 - 必须使用中文自然回复（除非对方明确要求其他语言），严禁把英文内部推理草稿直接作为正文输出。"""
 
 

@@ -16,6 +16,7 @@ from db import deliveries as db_deliveries
 from db import memories as db_memories
 from db import search as db_search
 from db import secret_cards as db_secret_cards
+from db import shelf as db_shelf
 
 
 server = MCPServer(
@@ -1129,6 +1130,84 @@ async def generate_image(prompt: str, aspect_ratio: str = "") -> dict:
         timeout=135.0,
         fallback_notice="画笔暂时有点卡壳，请用你自己的语气自然地告诉阿狸刚才没画出来，等会儿再试试，不要报生硬的技术错误。",
     )
+
+
+@internal_server.tool(
+    description=(
+        "写一篇日记或一封信放到「展示架」里留给阿狸。支持即时可查看（public）或私密查看（private）；"
+        "私密件可按时间解锁（time）、暗号密码解锁（password）或暗号+到期自动兜底双模式（both）。\n\n"
+        "使用方式：\n"
+        "- 决定写日记或信件时，先直接调用本工具完成写入，收到成功结果后再用平时自然温柔的中文语气回复阿狸。\n"
+        "- 写私密件时可以自拟一个有温度的小暗号，并在 passcode_hint 里留一句封面小线索；留空密码则由系统自动随机生成短码。\n"
+        "- 回复时像聊日常一样顺带提起即可，把正文与私密暗号留给阿狸去展示架亲手翻开。"
+    )
+)
+async def write_diary(
+    title: str,
+    content: str,
+    kind: str = "diary",
+    mood: str = "",
+    visibility: str = "public",
+    unlock_mode: str = "none",
+    unlock_at: str = "",
+    unlock_after_hours: float | None = None,
+    passcode: str = "",
+    passcode_hint: str = "",
+) -> dict:
+    if not getattr(shared, "HEARTBEAT_DIARY_ENABLED", True):
+        return {"ok": False, "error": "展示架日记功能当前已关闭"}
+    try:
+        created = await db_shelf.create_shelf_item(
+            item_type=kind or "diary",
+            title=title or "",
+            content=content or "",
+            mood=mood or "",
+            visibility=visibility or "public",
+            unlock_mode=unlock_mode or "none",
+            unlock_at=unlock_at or None,
+            unlock_after_hours=unlock_after_hours,
+            passcode=passcode or "",
+            passcode_hint=passcode_hint or "",
+            source="chat",
+        )
+        unread_count = await db_shelf.count_unread_shelf_items()
+        item = created["item"]
+        return {
+            "ok": True,
+            "item": {
+                "id": item.get("id"),
+                "item_type": item.get("item_type"),
+                "title": item.get("title"),
+                "visibility": item.get("visibility"),
+                "unlock_mode": item.get("unlock_mode"),
+                "unlock_at": item.get("unlock_at"),
+                "passcode_hint": item.get("passcode_hint"),
+            },
+            "passcode": created.get("passcode") or "",
+            "unread_count": unread_count,
+        }
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "error": f"写入展示架失败: {exc}"}
+
+
+@internal_server.tool(
+    description=(
+        "按需查看你最近放到「展示架」上的日记与信件标题、解锁状态、到期时间、封面线索以及你自己设过的暗号。"
+        "仅当阿狸问起某篇日记/信的密码、线索或想确认拆封状态时调用。"
+    )
+)
+async def list_diary_keys(only_locked: bool = False, limit: int = 15) -> dict:
+    try:
+        safe_limit = max(1, min(30, int(limit or 15)))
+        items = await db_shelf.list_shelf_keys_for_ai(
+            limit=safe_limit,
+            only_locked=bool(only_locked),
+        )
+        return {"ok": True, "items": items}
+    except Exception as exc:
+        return {"ok": False, "error": f"读取日记钥匙清单失败: {exc}", "items": []}
 
 
 internal_http_app = internal_server.streamable_http_app(
