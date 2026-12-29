@@ -327,6 +327,19 @@ class TestShelfCollectDedupeAndTombstone(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(fake_pool.rows), 1)
             self.assertEqual(r2["item"]["payload"]["thumb_data_url"], "data:image/webp;base64,UklGRh4AAABXRUJQ")
 
+            # 2b. 更高版本的 thumb_v 允许覆盖旧缩略图
+            r2b = await db_shelf.collect_shelf_item(
+                item_type="image",
+                title="雪夜橘猫",
+                media_url="/api/media/gen/20261229/cat.png",
+                render_kind="ai-image",
+                payload={"thumb_data_url": "data:image/webp;base64,NEWV2THUMB", "thumb_v": 2},
+                now_utc=now,
+            )
+            self.assertEqual(r2b["status"], "exists")
+            self.assertEqual(r2b["item"]["payload"]["thumb_data_url"], "data:image/webp;base64,NEWV2THUMB")
+            self.assertEqual(r2b["item"]["payload"]["thumb_v"], 2)
+
             # 3. 用户删除该自动收录项 → 变为轻量墓碑（清空大字段）
             deleted = await db_shelf.delete_shelf_item(item_id, now_utc=now)
             self.assertTrue(deleted)

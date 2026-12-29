@@ -150,7 +150,7 @@ def _sanitize_collect_payload(payload: dict | None) -> dict | None:
         if thumb_clean.startswith("data:image/") and len(thumb_clean) <= MAX_THUMB_DATA_URL_CHARS:
             cleaned["thumb_data_url"] = thumb_clean
 
-    for num_key in ("width", "height"):
+    for num_key in ("width", "height", "thumb_v"):
         val = payload.get(num_key)
         if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
             cleaned[num_key] = int(val)
@@ -667,7 +667,18 @@ async def collect_shelf_item(
 
             need_patch = False
             if clean_payload:
+                incoming_tv = int(clean_payload.get("thumb_v") or 0)
+                existing_tv = int(merged_payload.get("thumb_v") or 0)
+                if incoming_tv > existing_tv and clean_payload.get("thumb_data_url"):
+                    merged_payload["thumb_data_url"] = clean_payload["thumb_data_url"]
+                    merged_payload["thumb_v"] = incoming_tv
+                    need_patch = True
                 for k, v in clean_payload.items():
+                    if k in ("thumb_data_url", "thumb_v"):
+                        if v and not merged_payload.get(k):
+                            merged_payload[k] = v
+                            need_patch = True
+                        continue
                     if v and not merged_payload.get(k):
                         merged_payload[k] = v
                         need_patch = True
