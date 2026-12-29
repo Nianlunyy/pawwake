@@ -695,13 +695,33 @@ async def init_tables():
                 media_url       TEXT NOT NULL DEFAULT '',
                 render_kind     TEXT NOT NULL DEFAULT '',
                 payload_json    JSONB DEFAULT NULL,
+                dedupe_key      TEXT NOT NULL DEFAULT '',
+                deleted_at      TIMESTAMPTZ DEFAULT NULL,
                 created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
         """)
         await conn.execute("""
+            ALTER TABLE shelf_items
+            ADD COLUMN IF NOT EXISTS dedupe_key TEXT NOT NULL DEFAULT '';
+        """)
+        await conn.execute("""
+            ALTER TABLE shelf_items
+            ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;
+        """)
+        await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_shelf_items_created
             ON shelf_items (is_pinned DESC, created_at DESC, id DESC);
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_shelf_items_active_created
+            ON shelf_items (is_pinned DESC, created_at DESC, id DESC)
+            WHERE deleted_at IS NULL;
+        """)
+        await conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_shelf_items_dedupe_key
+            ON shelf_items (dedupe_key)
+            WHERE dedupe_key <> '';
         """)
         await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_shelf_items_type_vis

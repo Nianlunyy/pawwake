@@ -13,7 +13,7 @@ router = APIRouter()
 @router.get("/api/shelf")
 async def api_list_shelf(
     category: str = Query(default="all"),
-    limit: int = Query(default=50, ge=1, le=100),
+    limit: int = Query(default=80, ge=1, le=120),
     offset: int = Query(default=0, ge=0),
 ):
     try:
@@ -138,6 +138,44 @@ async def api_ai_write_shelf(body: dict = Body(default={})):
         return JSONResponse(status_code=400, content={"error": str(exc)})
     except Exception:
         return shared._api_failure("写入展示架失败")
+
+
+@router.post("/api/shelf/collect")
+async def api_collect_shelf_item(body: dict = Body(default={})):
+    """自动/手动收录图片、代码画作或互动应用卡片（唯一指纹防重 + 墓碑防复活）。"""
+    try:
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "请求体必须为 JSON 对象"})
+        res = await db_shelf.collect_shelf_item(
+            item_type=body.get("item_type") or body.get("kind") or "image",
+            title=body.get("title") or "",
+            content=body.get("content") or "",
+            media_url=body.get("media_url") or "",
+            render_kind=body.get("render_kind") or "",
+            payload=body.get("payload") if isinstance(body.get("payload"), dict) else None,
+            source=body.get("source") or "chat",
+            session_id=body.get("session_id") or "",
+            dedupe_key=body.get("dedupe_key") or "",
+            force_restore=bool(body.get("force_restore")),
+            created_at=body.get("created_at"),
+        )
+        return {"ok": True, **res}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    except Exception:
+        return shared._api_failure("收录到展示架失败")
+
+
+@router.post("/api/shelf/collect-batch")
+async def api_collect_shelf_batch(body: dict = Body(default={})):
+    """批量补录历史作品（供前端/Worker 从 D1 历史消息一次性导入，保留原始创作时间）。"""
+    try:
+        if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            return JSONResponse(status_code=400, content={"error": "请求体需包含 items 数组"})
+        summary = await db_shelf.collect_shelf_items_batch(body["items"])
+        return {"status": "ok", **summary}
+    except Exception:
+        return shared._api_failure("批量补录展示架作品失败")
 
 
 @router.get("/api/shelf/ai-keys")

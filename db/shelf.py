@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -11,12 +12,17 @@ import shared
 from db import core as db_core
 
 MAX_TITLE_CHARS = 120
-MAX_CONTENT_CHARS = 40000
+MAX_CONTENT_CHARS = 120000
 MAX_MOOD_CHARS = 32
 MAX_HINT_CHARS = 240
 MAX_PASSCODE_CHARS = 64
+MAX_DEDUPE_KEY_CHARS = 160
+MAX_THUMB_DATA_URL_CHARS = 95000
 
 VALID_ITEM_TYPES = ("diary", "letter", "image", "widget", "journal", "chibi", "drawing")
+BOOK_ITEM_TYPES = ("diary", "letter")
+GALLERY_ITEM_TYPES = ("image", "journal", "chibi", "drawing")
+COLLECTIBLE_ITEM_TYPES = ("image", "widget", "journal", "chibi", "drawing")
 VALID_VISIBILITIES = ("public", "private")
 VALID_UNLOCK_MODES = ("none", "time", "password", "both")
 VALID_SOURCES = ("heartbeat", "chat", "manual")
@@ -92,6 +98,64 @@ def _normalize_source(raw: str | None) -> str:
     if val not in VALID_SOURCES:
         val = "heartbeat"
     return val
+
+
+def build_dedupe_key(
+    *,
+    item_type: str = "",
+    render_kind: str = "",
+    media_url: str = "",
+    content: str = "",
+    explicit_key: str = "",
+) -> str:
+    """生成稳定的防重指纹，确保同一作品刷新/重登绝不重复收录，删后也不复活。"""
+    raw_explicit = re.sub(r"\s+", "", str(explicit_key or "").strip())
+    if raw_explicit:
+        return raw_explicit[:MAX_DEDUPE_KEY_CHARS]
+
+    clean_type = _normalize_item_type(item_type)
+    clean_kind = str(render_kind or "").strip().lower()[:32]
+    clean_url = str(media_url or "").strip()
+    if clean_type == "image" and clean_url:
+        # 去掉查询串与锚点，保留规范化站内路径
+        base_url = clean_url.split("?", 1)[0].split("#", 1)[0]
+        if len(base_url) <= MAX_DEDUPE_KEY_CHARS - 4:
+            return f"img:{base_url}"
+        digest = hashlib.sha256(base_url.encode("utf-8")).hexdigest()[:32]
+        return f"img:sha256:{digest}"
+
+    norm_content = re.sub(r"\r\n?", "\n", str(content or "")).strip()
+    digest = hashlib.sha256(f"{clean_type}|{clean_kind}|{norm_content}".encode("utf-8")).hexdigest()[:32]
+    prefix = "widget" if clean_type == "widget" else "art"
+    kind_seg = clean_kind or clean_type
+    return f"{prefix}:{kind_seg}:{digest}"[:MAX_DEDUPE_KEY_CHARS]
+
+
+def _sanitize_collect_payload(payload: dict | None) -> dict | None:
+    if not isinstance(payload, dict):
+        return None
+    cleaned: dict = {}
+    for key in ("prompt", "aspect_ratio", "brush_label", "state_key", "message_id", "source_label"):
+        val = payload.get(key)
+        if val is None:
+            continue
+        s = str(val).strip()
+        if not s:
+            continue
+        cleaned[key] = s[:4000] if key == "prompt" else s[:180]
+
+    thumb = payload.get("thumb_data_url")
+    if isinstance(thumb, str):
+        thumb_clean = thumb.strip()
+        if thumb_clean.startswith("data:image/") and len(thumb_clean) <= MAX_THUMB_DATA_URL_CHARS:
+            cleaned["thumb_data_url"] = thumb_clean
+
+    for num_key in ("width", "height"):
+        val = payload.get(num_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            cleaned[num_key] = int(val)
+
+    return cleaned or None
 
 
 def parse_unlock_at(
@@ -227,6 +291,7 @@ def _serialize_shelf_item(
         "media_url": str(row["media_url"] or "") if (effective_unlocked or include_secret) else "",
         "render_kind": str(row["render_kind"] or ""),
         "payload": raw_payload if (effective_unlocked or include_secret) else None,
+        "dedupe_key": str(row["dedupe_key"] or "") if ("dedupe_key" in row) else "",
         "content": raw_content if (effective_unlocked or include_secret) else "",
         "preview": _make_preview(raw_content) if (effective_unlocked or include_secret) else "",
         "created_at": _to_iso(row["created_at"]),
@@ -269,13 +334,33 @@ async def ensure_shelf_table():
                 media_url       TEXT NOT NULL DEFAULT '',
                 render_kind     TEXT NOT NULL DEFAULT '',
                 payload_json    JSONB DEFAULT NULL,
+                dedupe_key      TEXT NOT NULL DEFAULT '',
+                deleted_at      TIMESTAMPTZ DEFAULT NULL,
                 created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
         """)
         await conn.execute("""
+            ALTER TABLE shelf_items
+            ADD COLUMN IF NOT EXISTS dedupe_key TEXT NOT NULL DEFAULT '';
+        """)
+        await conn.execute("""
+            ALTER TABLE shelf_items
+            ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ DEFAULT NULL;
+        """)
+        await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_shelf_items_created
             ON shelf_items (is_pinned DESC, created_at DESC, id DESC);
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_shelf_items_active_created
+            ON shelf_items (is_pinned DESC, created_at DESC, id DESC)
+            WHERE deleted_at IS NULL;
+        """)
+        await conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_shelf_items_dedupe_key
+            ON shelf_items (dedupe_key)
+            WHERE dedupe_key <> '';
         """)
         await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_shelf_items_type_vis
@@ -298,7 +383,8 @@ async def _auto_unlock_due_items(conn, now_utc: datetime) -> int:
             unlocked_at = COALESCE(unlocked_at, $1),
             unlock_method = CASE WHEN unlock_method = '' THEN 'time' ELSE unlock_method END,
             updated_at = $1
-        WHERE is_unlocked = FALSE
+        WHERE deleted_at IS NULL
+          AND is_unlocked = FALSE
           AND unlock_mode IN ('time', 'both')
           AND unlock_at IS NOT NULL
           AND unlock_at <= $1
@@ -437,37 +523,328 @@ async def create_shelf_item(
     }
 
 
+def _parse_optional_created_at(raw, fallback: datetime) -> datetime:
+    if raw is None or raw == "":
+        return fallback
+    if isinstance(raw, datetime):
+        dt = raw
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=dt_timezone.utc)
+        return dt.astimezone(dt_timezone.utc)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        ts = float(raw)
+        if ts > 1e12:
+            ts = ts / 1000.0
+        if ts > 0:
+            try:
+                return datetime.fromtimestamp(ts, tz=dt_timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return fallback
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isdigit():
+            return _parse_optional_created_at(int(s), fallback)
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s.replace(" ", "T"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=dt_timezone.utc)
+            return dt.astimezone(dt_timezone.utc)
+        except ValueError:
+            return fallback
+    return fallback
+
+
+async def collect_shelf_item(
+    *,
+    item_type: str = "image",
+    title: str = "",
+    content: str = "",
+    media_url: str = "",
+    render_kind: str = "",
+    payload: dict | None = None,
+    source: str = "chat",
+    session_id: str = "",
+    dedupe_key: str = "",
+    force_restore: bool = False,
+    created_at=None,
+    now_utc: datetime | None = None,
+) -> dict:
+    """自动/手动收录图片、代码画作或互动应用卡片到展示架（硬防重 + 软删除墓碑防复活）。"""
+    await ensure_shelf_table()
+    now = _now_utc(now_utc)
+    item_created_at = _parse_optional_created_at(created_at, now)
+
+    norm_type = _normalize_item_type(item_type)
+    if norm_type not in COLLECTIBLE_ITEM_TYPES:
+        raise ValueError(f"不支持自动收录的类型: {norm_type}")
+
+    norm_kind = str(render_kind or "").strip().lower()[:32]
+    norm_media = str(media_url or "").strip()[:1000]
+    norm_content = str(content or "").strip()
+    if len(norm_content) > MAX_CONTENT_CHARS:
+        norm_content = norm_content[:MAX_CONTENT_CHARS].rstrip()
+
+    if norm_type == "image" and not norm_media:
+        raise ValueError("图片作品缺少 media_url")
+    if norm_type != "image" and not norm_content:
+        raise ValueError("画作或互动卡片缺少源码内容")
+
+    default_titles = {
+        "image": "灵感画作",
+        "journal": "水彩手帐页",
+        "chibi": "小动物拍立得",
+        "drawing": "手绘小画",
+        "widget": "互动小卡片",
+    }
+    norm_title = str(title or "").strip()[:MAX_TITLE_CHARS] or default_titles.get(norm_type, "展示架收藏")
+    norm_source = _normalize_source(source)
+    clean_payload = _sanitize_collect_payload(payload)
+    norm_dedupe_key = build_dedupe_key(
+        item_type=norm_type,
+        render_kind=norm_kind,
+        media_url=norm_media,
+        content=norm_content,
+        explicit_key=dedupe_key,
+    )
+
+    pool = await db_core.get_pool()
+    async with pool.acquire() as conn:
+        existing = await conn.fetchrow(
+            "SELECT * FROM shelf_items WHERE dedupe_key = $1 LIMIT 1",
+            norm_dedupe_key,
+        )
+        if existing:
+            if existing["deleted_at"] is not None:
+                if not force_restore:
+                    return {"status": "dismissed", "collected": False, "item": None}
+                payload_str = json.dumps(clean_payload, ensure_ascii=False) if clean_payload else None
+                restored = await conn.fetchrow(
+                    """
+                    UPDATE shelf_items
+                    SET deleted_at = NULL,
+                        item_type = $2,
+                        source = $3,
+                        session_id = $4,
+                        title = $5,
+                        content = $6,
+                        media_url = $7,
+                        render_kind = $8,
+                        payload_json = $9::jsonb,
+                        is_unlocked = TRUE,
+                        is_read = TRUE,
+                        updated_at = $10
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    int(existing["id"]),
+                    norm_type,
+                    norm_source,
+                    str(session_id or "").strip(),
+                    norm_title,
+                    norm_content,
+                    norm_media,
+                    norm_kind,
+                    payload_str,
+                    now,
+                )
+                return {
+                    "status": "restored",
+                    "collected": True,
+                    "item": _serialize_shelf_item(restored, now_utc=now, include_secret=False),
+                }
+
+            # 已存在且未删除：若新请求带了留念缩略图/提示词而库里还没有，静默补全
+            merged_payload = existing["payload_json"]
+            if isinstance(merged_payload, str):
+                try:
+                    merged_payload = json.loads(merged_payload)
+                except (ValueError, TypeError):
+                    merged_payload = {}
+            if not isinstance(merged_payload, dict):
+                merged_payload = {}
+
+            need_patch = False
+            if clean_payload:
+                for k, v in clean_payload.items():
+                    if v and not merged_payload.get(k):
+                        merged_payload[k] = v
+                        need_patch = True
+
+            next_content = str(existing["content"] or "")
+            if not next_content and norm_content:
+                next_content = norm_content
+                need_patch = True
+
+            if need_patch:
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE shelf_items
+                    SET content = $2,
+                        payload_json = $3::jsonb,
+                        updated_at = $4
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    int(existing["id"]),
+                    next_content,
+                    json.dumps(merged_payload, ensure_ascii=False),
+                    now,
+                )
+                return {
+                    "status": "exists",
+                    "collected": False,
+                    "item": _serialize_shelf_item(updated, now_utc=now, include_secret=False),
+                }
+
+            return {
+                "status": "exists",
+                "collected": False,
+                "item": _serialize_shelf_item(existing, now_utc=now, include_secret=False),
+            }
+
+        payload_str = json.dumps(clean_payload, ensure_ascii=False) if clean_payload else None
+        row = await conn.fetchrow(
+            """
+            INSERT INTO shelf_items (
+                item_type, source, session_id, title, content, mood,
+                visibility, unlock_mode, unlock_at, passcode_plain, passcode_hint,
+                is_unlocked, unlocked_at, unlock_method, is_read, is_pinned,
+                media_url, render_kind, payload_json, dedupe_key, deleted_at,
+                created_at, updated_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, '',
+                'public', 'none', NULL, '', '',
+                TRUE, $11, 'public', TRUE, FALSE,
+                $7, $8, $9::jsonb, $10, NULL,
+                $11, $6
+            )
+            ON CONFLICT (dedupe_key) WHERE dedupe_key <> '' DO NOTHING
+            RETURNING *
+            """,
+            norm_type,
+            norm_source,
+            str(session_id or "").strip(),
+            norm_title,
+            norm_content,
+            now,
+            norm_media,
+            norm_kind,
+            payload_str,
+            norm_dedupe_key,
+            item_created_at,
+        )
+        if not row:
+            # 并发冲突兜底：回查已有记录
+            raced = await conn.fetchrow(
+                "SELECT * FROM shelf_items WHERE dedupe_key = $1 LIMIT 1",
+                norm_dedupe_key,
+            )
+            if not raced or raced["deleted_at"] is not None:
+                return {"status": "dismissed", "collected": False, "item": None}
+            return {
+                "status": "exists",
+                "collected": False,
+                "item": _serialize_shelf_item(raced, now_utc=now, include_secret=False),
+            }
+
+    return {
+        "status": "created",
+        "collected": True,
+        "item": _serialize_shelf_item(row, now_utc=now, include_secret=False),
+    }
+
+
+async def collect_shelf_items_batch(
+    items: list[dict],
+    *,
+    now_utc: datetime | None = None,
+) -> dict:
+    """批量补录历史作品（单批最多 100 条，逐条走统一防重与软删除墓碑逻辑）。"""
+    await ensure_shelf_table()
+    now = _now_utc(now_utc)
+    created = 0
+    exists = 0
+    dismissed = 0
+    skipped = 0
+    for raw in (items or [])[:100]:
+        if not isinstance(raw, dict):
+            skipped += 1
+            continue
+        try:
+            res = await collect_shelf_item(
+                item_type=raw.get("item_type") or raw.get("kind") or "image",
+                title=raw.get("title") or "",
+                content=raw.get("content") or "",
+                media_url=raw.get("media_url") or "",
+                render_kind=raw.get("render_kind") or "",
+                payload=raw.get("payload") if isinstance(raw.get("payload"), dict) else None,
+                source=raw.get("source") or "chat",
+                session_id=raw.get("session_id") or "",
+                dedupe_key=raw.get("dedupe_key") or "",
+                force_restore=False,
+                created_at=raw.get("created_at"),
+                now_utc=now,
+            )
+            st = res.get("status")
+            if st in ("created", "restored"):
+                created += 1
+            elif st == "exists":
+                exists += 1
+            elif st == "dismissed":
+                dismissed += 1
+            else:
+                skipped += 1
+        except ValueError:
+            skipped += 1
+    return {
+        "created": created,
+        "exists": exists,
+        "dismissed": dismissed,
+        "skipped": skipped,
+        "total": created + exists + dismissed + skipped,
+    }
+
+
 async def list_shelf_items(
     *,
     category: str = "all",
-    limit: int = 50,
+    limit: int = 80,
     offset: int = 0,
     now_utc: datetime | None = None,
 ) -> dict:
     await ensure_shelf_table()
     now = _now_utc(now_utc)
     cat = str(category or "all").strip().lower() or "all"
-    lim = max(1, min(100, int(limit or 50)))
+    lim = max(1, min(120, int(limit or 80)))
     off = max(0, int(offset or 0))
 
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         await _auto_unlock_due_items(conn, now)
 
-        where_clause = "TRUE"
+        where_clause = "deleted_at IS NULL"
         params: list = []
-        if cat == "diary":
-            where_clause = "item_type = 'diary'"
+        if cat in ("books", "bookcase"):
+            where_clause = "deleted_at IS NULL AND item_type IN ('diary', 'letter')"
+        elif cat in ("gallery", "media"):
+            where_clause = "deleted_at IS NULL AND item_type IN ('image', 'journal', 'chibi', 'drawing')"
+        elif cat in ("apps", "widgets"):
+            where_clause = "deleted_at IS NULL AND item_type = 'widget'"
+        elif cat == "diary":
+            where_clause = "deleted_at IS NULL AND item_type = 'diary'"
         elif cat == "letter":
-            where_clause = "item_type = 'letter'"
+            where_clause = "deleted_at IS NULL AND item_type = 'letter'"
         elif cat == "private":
-            where_clause = "visibility = 'private'"
+            where_clause = "deleted_at IS NULL AND visibility = 'private'"
         elif cat == "locked":
-            where_clause = "is_unlocked = FALSE"
+            where_clause = "deleted_at IS NULL AND is_unlocked = FALSE"
         elif cat == "pinned":
-            where_clause = "is_pinned = TRUE"
+            where_clause = "deleted_at IS NULL AND is_pinned = TRUE"
         elif cat in VALID_ITEM_TYPES:
-            where_clause = "item_type = $1"
+            where_clause = "deleted_at IS NULL AND item_type = $1"
             params.append(cat)
 
         rows = await conn.fetch(
@@ -486,12 +863,16 @@ async def list_shelf_items(
             """
             SELECT
                 COUNT(*)::int AS total_all,
+                COUNT(*) FILTER (WHERE item_type IN ('diary', 'letter'))::int AS total_books,
+                COUNT(*) FILTER (WHERE item_type IN ('image', 'journal', 'chibi', 'drawing'))::int AS total_gallery,
+                COUNT(*) FILTER (WHERE item_type = 'widget')::int AS total_apps,
                 COUNT(*) FILTER (WHERE item_type = 'diary')::int AS total_diary,
                 COUNT(*) FILTER (WHERE item_type = 'letter')::int AS total_letter,
                 COUNT(*) FILTER (WHERE visibility = 'private')::int AS total_private,
                 COUNT(*) FILTER (WHERE is_unlocked = FALSE)::int AS locked_count,
                 COUNT(*) FILTER (WHERE is_unlocked = TRUE AND is_read = FALSE)::int AS unread_count
             FROM shelf_items
+            WHERE deleted_at IS NULL
             """
         )
 
@@ -504,6 +885,9 @@ async def list_shelf_items(
         "locked_count": int(counts_row["locked_count"] or 0) if counts_row else 0,
         "counts": {
             "all": total_all,
+            "books": int(counts_row["total_books"] or 0) if counts_row else 0,
+            "gallery": int(counts_row["total_gallery"] or 0) if counts_row else 0,
+            "apps": int(counts_row["total_apps"] or 0) if counts_row else 0,
             "diary": int(counts_row["total_diary"] or 0) if counts_row else 0,
             "letter": int(counts_row["total_letter"] or 0) if counts_row else 0,
             "private": int(counts_row["total_private"] or 0) if counts_row else 0,
@@ -517,7 +901,10 @@ async def get_shelf_item(item_id: int, *, now_utc: datetime | None = None) -> di
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         await _auto_unlock_due_items(conn, now)
-        row = await conn.fetchrow("SELECT * FROM shelf_items WHERE id = $1", int(item_id))
+        row = await conn.fetchrow(
+            "SELECT * FROM shelf_items WHERE id = $1 AND deleted_at IS NULL",
+            int(item_id),
+        )
     if not row:
         return None
     return _serialize_shelf_item(row, now_utc=now, include_secret=False)
@@ -535,7 +922,10 @@ async def unlock_shelf_item(
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         await _auto_unlock_due_items(conn, now)
-        row = await conn.fetchrow("SELECT * FROM shelf_items WHERE id = $1", int(item_id))
+        row = await conn.fetchrow(
+            "SELECT * FROM shelf_items WHERE id = $1 AND deleted_at IS NULL",
+            int(item_id),
+        )
         if not row:
             raise LookupError("这条展示架记录不存在")
 
@@ -558,7 +948,7 @@ async def unlock_shelf_item(
                 unlocked_at = $2,
                 unlock_method = 'password',
                 updated_at = $2
-            WHERE id = $1
+            WHERE id = $1 AND deleted_at IS NULL
             RETURNING *
             """,
             int(item_id),
@@ -578,7 +968,7 @@ async def mark_shelf_item_read(item_id: int, *, now_utc: datetime | None = None)
             UPDATE shelf_items
             SET is_read = CASE WHEN is_unlocked THEN TRUE ELSE is_read END,
                 updated_at = $2
-            WHERE id = $1
+            WHERE id = $1 AND deleted_at IS NULL
             RETURNING *
             """,
             int(item_id),
@@ -611,7 +1001,7 @@ async def update_shelf_item(
     async with pool.acquire() as conn:
         await _auto_unlock_due_items(conn, now)
         row = await conn.fetchrow(
-            f"UPDATE shelf_items SET {', '.join(sets)} WHERE id = $1 RETURNING *",
+            f"UPDATE shelf_items SET {', '.join(sets)} WHERE id = $1 AND deleted_at IS NULL RETURNING *",
             *params,
         )
     if not row:
@@ -619,10 +1009,37 @@ async def update_shelf_item(
     return _serialize_shelf_item(row, now_utc=now, include_secret=False)
 
 
-async def delete_shelf_item(item_id: int) -> bool:
+async def delete_shelf_item(item_id: int, *, now_utc: datetime | None = None) -> bool:
+    """删除展示架条目：带 dedupe_key 的自动收录项转为轻量防重墓碑，普通日记/信件直接删除。"""
     await ensure_shelf_table()
+    now = _now_utc(now_utc)
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, dedupe_key, deleted_at FROM shelf_items WHERE id = $1",
+            int(item_id),
+        )
+        if not row or row["deleted_at"] is not None:
+            return False
+        if str(row["dedupe_key"] or "").strip():
+            result = await conn.execute(
+                """
+                UPDATE shelf_items
+                SET deleted_at = $2,
+                    title = '',
+                    content = '',
+                    mood = '',
+                    media_url = '',
+                    payload_json = NULL,
+                    is_pinned = FALSE,
+                    is_read = TRUE,
+                    updated_at = $2
+                WHERE id = $1 AND deleted_at IS NULL
+                """,
+                int(item_id),
+                now,
+            )
+            return str(result).endswith(" 1")
         result = await conn.execute("DELETE FROM shelf_items WHERE id = $1", int(item_id))
     return str(result).endswith(" 1")
 
@@ -637,7 +1054,7 @@ async def count_unread_shelf_items(*, now_utc: datetime | None = None) -> int:
             """
             SELECT COUNT(*)::int AS cnt
             FROM shelf_items
-            WHERE is_unlocked = TRUE AND is_read = FALSE
+            WHERE deleted_at IS NULL AND is_unlocked = TRUE AND is_read = FALSE
             """
         )
     return int(row["cnt"] or 0) if row else 0
@@ -656,7 +1073,8 @@ async def count_today_heartbeat_diaries(*, now_utc: datetime | None = None) -> i
             """
             SELECT COUNT(*)::int AS cnt
             FROM shelf_items
-            WHERE source = 'heartbeat'
+            WHERE deleted_at IS NULL
+              AND source = 'heartbeat'
               AND item_type IN ('diary', 'letter')
               AND created_at >= $1
             """,
@@ -678,7 +1096,7 @@ async def list_shelf_keys_for_ai(
     pool = await db_core.get_pool()
     async with pool.acquire() as conn:
         await _auto_unlock_due_items(conn, now)
-        where_sql = "is_unlocked = FALSE" if only_locked else "TRUE"
+        where_sql = "deleted_at IS NULL AND is_unlocked = FALSE" if only_locked else "deleted_at IS NULL"
         rows = await conn.fetch(
             f"""
             SELECT * FROM shelf_items
